@@ -105,8 +105,8 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
         scroll.documentView = textView
         bg.addSubview(scroll)
 
-        input.frame = NSRect(x: 12, y: 16, width: W - 96, height: 30)
-        input.placeholderString = "말 걸기… (Enter로 보내기)"
+        input.frame = NSRect(x: 12, y: 16, width: W - 138, height: 30)
+        input.placeholderString = "말 걸기… 🎤 누르면 말로 해도 돼"
         input.font = .systemFont(ofSize: 14)
         input.focusRingType = .none
         input.bezelStyle = .roundedBezel
@@ -123,6 +123,11 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
             bg.addSubview(b)
             chipButtons.append(b)
         }
+
+        let mic = FlatButton("🎤", target: self, action: #selector(micTapped), accent: hexColor(0x6B3FA0))
+        mic.frame = NSRect(x: W - 120, y: 16, width: 36, height: 30)
+        mic.toolTip = "말로 하기 (받아쓰기)"
+        bg.addSubview(mic)
 
         sendButton = FlatButton("보내기", target: self, action: #selector(sendTapped), accent: hexColor(0x3F8F35))
         sendButton.frame = NSRect(x: W - 78, y: 16, width: 66, height: 30)
@@ -232,6 +237,16 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
         input.stringValue = ""
         append(role: .me, text)
         onSend?(text)
+    }
+
+    /// Starts macOS dictation in the input field so children can talk instead of type.
+    @objc private func micTapped() {
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+        panel.makeFirstResponder(input)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            NSApp.sendAction(Selector(("startDictation:")), to: nil, from: self)
+        }
     }
 
     @objc private func chipTapped(_ sender: NSButton) {

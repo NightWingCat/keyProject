@@ -128,10 +128,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
 
         if store.state.hatched { welcomeBack() }
+        runDemoScript()
         careTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in self?.careCheck() }
     }
 
     func applicationWillTerminate(_ note: Notification) { brain.shutdown(); Speaker.stop() }
+
+    /// Dev/test only: `DINOPET_DEMO="chat;say:나는 민수야;wait:3;feed"` drives the UI without a mouse.
+    private func runDemoScript() {
+        guard let script = ProcessInfo.processInfo.environment["DINOPET_DEMO"] else { return }
+        var delay = 2.0
+        for step in script.split(separator: ";").map(String.init) {
+            let parts = step.split(separator: ":", maxSplits: 1).map(String.init)
+            let arg = parts.count > 1 ? parts[1] : ""
+            if parts[0] == "wait" { delay += Double(arg) ?? 1; continue }
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self else { return }
+                switch parts[0] {
+                case "click": self.pet.clicked()
+                case "chat": self.openChat()
+                case "say": self.chat.append(role: .me, arg); self.send(arg)
+                case "chip": self.chip(Int(arg) ?? 0)
+                case "feed": self.feed()
+                case "pet": self.pet.petted()
+                case "bond": self.store.state.bond = Int(arg) ?? 0; self.chat.refreshHeader()
+                case "grow": self.grew(Companion.addBond(.feed))
+                case "close": self.chat.close(); self.pet.stayStill = false
+                case "snap":   // snapshot the chat panel and the pet into <arg>-chat.png / <arg>-pet.png
+                    for (view, suffix) in [(self.chat.panel.contentView, "chat"), (self.pet.view as NSView?, "pet")] {
+                        guard let v = view, let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { continue }
+                        v.cacheDisplay(in: v.bounds, to: rep)
+                        writePNG(rep, "\(arg)-\(suffix).png")
+                    }
+                case "quit": NSApp.terminate(nil)
+                default: break
+                }
+            }
+            delay += 1.5
+        }
+    }
 
     // MARK: Companion moments
 
@@ -144,9 +179,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             guard let self else { return }
             if self.store.state.friendName == nil {
-                self.pet.say("안녕! 나를 눌러서 네 이름을 알려 줄래? 🦖", duration: 6)
+                self.pet.say("안녕! 나를 눌러서 네 이름을 알려 줄래? 🦖", duration: 6, speak: false)
             } else {
-                self.pet.say(Companion.greeting(), duration: 6)
+                self.pet.say(Companion.greeting(), duration: 6, speak: !Companion.isBedtime)
                 if Companion.isBedtime { DispatchQueue.main.asyncAfter(deadline: .now() + 6) { self.pet.forceSleep() } }
             }
         }
@@ -155,16 +190,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Runs every minute: gentle hunger and bedtime nudges.
     private func careCheck() {
         guard store.state.hatched, !chat.isOpen, pet.mode != .sleep else { return }
-        if Companion.isHungry && Date().timeIntervalSince(lastHungryNudge) > 45 * 60 {
+        if Companion.isHungry && !Companion.isBedtime && Date().timeIntervalSince(lastHungryNudge) > 45 * 60 {
             lastHungryNudge = Date()
-            pet.say("배고파… 🍎 나 밥 줄래? (나를 우클릭 → 밥 주기)", duration: 6)
+            pet.say("배고파… 🍎 나 밥 줄래? (나를 우클릭 → 밥 주기)", duration: 6, speak: false)
             return
         }
         let h = Calendar.current.component(.hour, from: Date())
         let today = Store.dayKey()
         if store.state.kidMode && h >= 21 && bedtimeNudgedDay != today {
             bedtimeNudgedDay = today
-            pet.say("\(Companion.friend), 이제 잘 시간이야. 나도 잘게. 내일 또 놀자! 🌙", duration: 7)
+            pet.say("\(Companion.friend), 이제 잘 시간이야. 나도 잘게. 내일 또 놀자! 🌙", duration: 7, speak: false)
             DispatchQueue.main.asyncAfter(deadline: .now() + 7) { [weak self] in self?.pet.forceSleep() }
         }
     }

@@ -53,8 +53,12 @@ final class Store {
     var state: PetState { didSet { save() } }
 
     private init() {
-        dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("DinoPet", isDirectory: true)
+        if let custom = ProcessInfo.processInfo.environment["DINOPET_STATE_DIR"] {   // tests use a throwaway state
+            dir = URL(fileURLWithPath: custom, isDirectory: true)
+        } else {
+            dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("DinoPet", isDirectory: true)
+        }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         file = dir.appendingPathComponent("state.json")
         if let data = try? Data(contentsOf: file),
