@@ -42,11 +42,15 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
     var onNewChat: (() -> Void)?
     var onClose: (() -> Void)?
     var onApproval: ((_ allow: Bool, _ always: Bool) -> Void)?
+    var onChip: ((Int) -> Void)?
+    static let chips = ["📖 이야기", "❓ 퀴즈", "🔤 끝말잇기", "🍎 밥 주기"]
+    private var chipButtons: [FlatButton] = []
 
     private let W: CGFloat = 360, H: CGFloat = 470
     private var alwaysButton: FlatButton!
 
     var isOpen: Bool { panel.isVisible }
+    var isEmpty: Bool { textView.string.isEmpty }
 
     override init() {
         panel = KeyPanel(contentRect: NSRect(x: 0, y: 0, width: 360, height: 470),
@@ -86,7 +90,7 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
         close.frame = NSRect(x: W - 52, y: H - 40, width: 40, height: 26)
         bg.addSubview(close)
 
-        scroll.frame = NSRect(x: 12, y: 58, width: W - 24, height: H - 108)
+        scroll.frame = NSRect(x: 12, y: 90, width: W - 24, height: H - 140)
         scroll.hasVerticalScroller = true
         scroll.drawsBackground = false
         scroll.borderType = .noBorder
@@ -103,7 +107,7 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
 
         input.frame = NSRect(x: 12, y: 16, width: W - 96, height: 30)
         input.placeholderString = "말 걸기… (Enter로 보내기)"
-        input.font = .systemFont(ofSize: 13)
+        input.font = .systemFont(ofSize: 14)
         input.focusRingType = .none
         input.bezelStyle = .roundedBezel
         input.delegate = self
@@ -111,12 +115,21 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
         input.action = #selector(sendTapped)
         bg.addSubview(input)
 
+        let chipW = (W - 24 - 18) / 4
+        for (i, title) in ChatPanel.chips.enumerated() {
+            let b = FlatButton(title, target: self, action: #selector(chipTapped(_:)), accent: hexColor(0x34456B))
+            b.tag = i
+            b.frame = NSRect(x: 12 + CGFloat(i) * (chipW + 6), y: 54, width: chipW, height: 28)
+            bg.addSubview(b)
+            chipButtons.append(b)
+        }
+
         sendButton = FlatButton("보내기", target: self, action: #selector(sendTapped), accent: hexColor(0x3F8F35))
         sendButton.frame = NSRect(x: W - 78, y: 16, width: 66, height: 30)
         bg.addSubview(sendButton)
 
         // approval card (overlays the bottom of the transcript)
-        approval.frame = NSRect(x: 12, y: 54, width: W - 24, height: 120)
+        approval.frame = NSRect(x: 12, y: 86, width: W - 24, height: 120)
         approval.wantsLayer = true
         approval.layer?.cornerRadius = 10
         approval.layer?.backgroundColor = hexColor(0x2A2412, 0.97).cgColor
@@ -144,7 +157,8 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
     func refreshHeader() {
         let s = Store.shared.state
         let age = Store.shared.ageDays
-        header.stringValue = "🦖 \(s.name)" + (s.hatched ? "  ·  \(age + 1)일째" : "")
+        header.stringValue = "🦖 \(s.name)" + (s.hatched ? "  \(Companion.stage.name) \(Companion.heartsText)" : "")
+        header.toolTip = "함께한 지 \(age + 1)일째 · 우정 \(s.bond)점"
     }
 
     // MARK: Show / hide
@@ -152,11 +166,9 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
     func open(near anchor: NSRect) {
         refreshHeader()
         position(near: anchor)
+        NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
         panel.makeFirstResponder(input)
-        if textView.string.isEmpty {
-            append(role: .dino, "안녕! 무엇을 도와줄까? 터미널 작업이나 앱 제어도 할 수 있어. 실행 전에는 꼭 허락받을게.")
-        }
     }
 
     func close() { panel.orderOut(nil) }
@@ -178,8 +190,8 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
     func append(role: Role, _ text: String) {
         let color: NSColor, prefix: String, font: NSFont
         switch role {
-        case .me: color = hexColor(0x9CC8FF); prefix = "나  "; font = .systemFont(ofSize: 13, weight: .medium)
-        case .dino: color = .white; prefix = "🦖  "; font = .systemFont(ofSize: 13)
+        case .me: color = hexColor(0x9CC8FF); prefix = "나  "; font = .systemFont(ofSize: 15, weight: .medium)
+        case .dino: color = .white; prefix = "🦖  "; font = .systemFont(ofSize: 15)
         case .tool: color = hexColor(0xB9B9B9); prefix = "🔧  "; font = .monospacedSystemFont(ofSize: 11, weight: .regular)
         case .error: color = hexColor(0xFF8A8A); prefix = "⚠️  "; font = .systemFont(ofSize: 12)
         case .system: color = hexColor(0xC8E6A0); prefix = ""; font = .systemFont(ofSize: 12, weight: .medium)
@@ -220,6 +232,11 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
         input.stringValue = ""
         append(role: .me, text)
         onSend?(text)
+    }
+
+    @objc private func chipTapped(_ sender: NSButton) {
+        if busyState { return }
+        onChip?(sender.tag)
     }
 
     @objc private func newChatTapped() { clearTranscript(); hideApproval(); onNewChat?() }

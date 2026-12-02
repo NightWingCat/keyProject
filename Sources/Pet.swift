@@ -6,7 +6,7 @@ let canvasH = 30
 let spriteX = 4.0
 let spriteY = 6.0
 
-enum Mode { case egg, hatching, idle, walk, sleep, drag, air }
+enum Mode { case egg, hatching, idle, walk, sleep, drag, air, eat }
 enum Emote { case none, think, bang, heart, sleep }
 
 // MARK: - Windows
@@ -32,8 +32,27 @@ final class PetView: NSView {
     private var downOrigin: NSPoint = .zero
     private var dragging = false
 
+    private var strokeDistance: CGFloat = 0
+    private var lastMove: NSPoint?
+
     override var isFlipped: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                       owner: self, userInfo: nil))
+    }
+
+    // Moving the mouse back and forth over the dinosaur = petting.
+    override func mouseMoved(with event: NSEvent) {
+        let p = NSEvent.mouseLocation
+        if let last = lastMove { strokeDistance += hypot(p.x - last.x, p.y - last.y) }
+        lastMove = p
+        if strokeDistance > 260 { strokeDistance = 0; pet?.petted() }
+    }
+    override func mouseExited(with event: NSEvent) { lastMove = nil; strokeDistance = 0 }
 
     override func draw(_ dirtyRect: NSRect) {
         guard let pet, let ctx = NSGraphicsContext.current?.cgContext else { return }
@@ -121,6 +140,9 @@ final class PetController: NSObject {
     let bubble = BubbleWindow()
 
     var onClick: (() -> Void)?
+    var onPetted: (() -> Void)?
+    var onAte: (() -> Void)?
+    var onHatched: (() -> Void)?
     var menuProvider: (() -> NSMenu)?
     var onMoved: (() -> Void)?
 
@@ -139,6 +161,10 @@ final class PetController: NSObject {
     private var lastInteraction = Date()
     private var clock: TimeInterval = 0
     private var timer: Timer?
+
+    private var celebrateUntil: TimeInterval = 0
+    private var lastPet: TimeInterval = -10
+    private var eatStartedFull = false
 
     // egg
     private var crack = 0
@@ -193,8 +219,34 @@ final class PetController: NSObject {
 
     // MARK: Speech
 
-    func say(_ text: String, duration: TimeInterval = 4) {
+    func say(_ text: String, duration: TimeInterval = 4, speak: Bool = true) {
         bubble.show(text, above: spriteRect, duration: duration)
+        if speak { Speaker.speak(text) }
+    }
+
+    func celebrate() { celebrateUntil = clock + 1.6; Sound.play("Glass") }
+
+    func petted() {
+        guard mode == .idle || mode == .walk || mode == .sleep, clock - lastPet > 3 else { return }
+        lastPet = clock
+        lastInteraction = Date()
+        if mode == .sleep { setMode(.idle) }
+        if mode == .walk { setMode(.idle) }
+        emote = .heart
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
+            if self?.emote == .heart { self?.emote = .none }
+        }
+        Sound.play("Purr")
+        onPetted?()
+    }
+
+    /// Drops an apple from above; the dinosaur munches it.
+    func feed() {
+        guard mode != .egg && mode != .hatching && mode != .eat else { return }
+        lastInteraction = Date()
+        facingRight = true
+        pos.y = groundY()
+        setMode(.eat)
     }
 
     // MARK: Interaction
@@ -208,7 +260,7 @@ final class PetController: NSObject {
             wobbleUntil = clock + 0.5
             Sound.play("Pop")
             if crack >= 4 { setMode(.hatching); Sound.play("Hero") }
-        case .hatching: break
+        case .hatching, .eat: break
         case .sleep:
             setMode(.idle)
             say("하암… 깼어!", duration: 2)
@@ -293,7 +345,13 @@ final class PetController: NSObject {
                 Store.shared.state.bornAt = Date()
                 setMode(.idle)
                 jump(200)
-                say("안녕! 나는 \(Store.shared.state.name)야 🦖\n나를 클릭하면 이야기할 수 있어. 맥에서 도울 일 있으면 말해 줘!", duration: 8)
+                say("안녕! 나는 \(Store.shared.state.name)야 🦖\n나를 눌러서 말 걸어 줘!", duration: 8)
+                onHatched?()
+            }
+        case .eat:
+            if modeTime > 2.8 {
+                setMode(.idle)
+                onAte?()
             }
         case .idle:
             if stayStill { modeTime = 0; break }
@@ -370,10 +428,30 @@ final class PetController: NSObject {
                 out.append(Layer(grid: Sprites.eggBottomRight, x: spriteX + k * 6, y: spriteY + k * 2, alpha: CGFloat(1 - k)))
             }
             return out
+        case .eat:
+            let m = modeTime
+            let mouthX = spriteX + 19, mouthY = spriteY + 6
+            if m < 0.7 {
+                let k = m / 0.7
+                out.append(Layer(grid: Sprites.dressed(Sprites.dinoTalk, stage: Companion.stage.level), x: spriteX, y: spriteY))
+                out.append(Layer(grid: Sprites.apple, x: mouthX, y: -9 + (mouthY + 9) * k))
+            } else {
+                let chew = Int(m * 6) % 2 == 0
+                let base = chew ? Sprites.dinoTalk : Sprites.dinoHappy
+                out.append(Layer(grid: Sprites.dressed(base, stage: Companion.stage.level), x: spriteX, y: spriteY + (chew ? 0 : 1)))
+                let eaten = min(1, (m - 0.7) / 1.6)
+                let rows = Int(Double(Sprites.apple.h) * eaten)
+                let left = Sprites.apple.filtered { x, _ in x >= rows }
+                if eaten < 1 { out.append(Layer(grid: left, x: mouthX, y: mouthY)) }
+                if m > 2.3 { out.append(Layer(grid: Sprites.heart, x: spriteX + 18, y: 0 - (m - 2.3) * 4)) }
+            }
+            return out
         default:
-            out.append(Layer(grid: dinoFrame(), x: spriteX, y: spriteY + bob(), flip: !facingRight))
+            out.append(Layer(grid: Sprites.dressed(dinoFrame(), stage: Companion.stage.level),
+                             x: spriteX, y: spriteY + bob(), flip: !facingRight))
         }
         out += emoteLayers()
+        if clock < celebrateUntil { out += sparkles(phase: 1.0 - (celebrateUntil - clock) / 1.6 * 0.8) }
         return out
     }
 

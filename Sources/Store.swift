@@ -7,6 +7,42 @@ struct PetState: Codable {
     var scale = 4
     var sound = true
     var sessionId: String?
+
+    // companion
+    var friendName: String?
+    var bond = 0
+    var lastFedAt: Date?
+    var kidMode = true
+    var voice = true
+    var voiceName = "Yuna"
+    var bondDay = ""          // yyyy-MM-dd of the counters below
+    var petToday = 0
+    var chatBondToday = 0
+    var lastVisitDay = ""
+
+    init() {}
+
+    // Decode field by field so older state files (missing keys) keep working.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = PetState()
+        hatched = try c.decodeIfPresent(Bool.self, forKey: .hatched) ?? d.hatched
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? d.name
+        bornAt = try c.decodeIfPresent(Date.self, forKey: .bornAt)
+        scale = try c.decodeIfPresent(Int.self, forKey: .scale) ?? d.scale
+        sound = try c.decodeIfPresent(Bool.self, forKey: .sound) ?? d.sound
+        sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
+        friendName = try c.decodeIfPresent(String.self, forKey: .friendName)
+        bond = try c.decodeIfPresent(Int.self, forKey: .bond) ?? d.bond
+        lastFedAt = try c.decodeIfPresent(Date.self, forKey: .lastFedAt)
+        kidMode = try c.decodeIfPresent(Bool.self, forKey: .kidMode) ?? d.kidMode
+        voice = try c.decodeIfPresent(Bool.self, forKey: .voice) ?? d.voice
+        voiceName = try c.decodeIfPresent(String.self, forKey: .voiceName) ?? d.voiceName
+        bondDay = try c.decodeIfPresent(String.self, forKey: .bondDay) ?? d.bondDay
+        petToday = try c.decodeIfPresent(Int.self, forKey: .petToday) ?? d.petToday
+        chatBondToday = try c.decodeIfPresent(Int.self, forKey: .chatBondToday) ?? d.chatBondToday
+        lastVisitDay = try c.decodeIfPresent(String.self, forKey: .lastVisitDay) ?? d.lastVisitDay
+    }
 }
 
 final class Store {
@@ -37,6 +73,11 @@ final class Store {
         guard let born = state.bornAt else { return 0 }
         return Calendar.current.dateComponents([.day], from: Calendar.current.startOfDay(for: born),
                                                to: Calendar.current.startOfDay(for: Date())).day ?? 0
+    }
+
+    static func dayKey(_ d: Date = Date()) -> String {
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; f.locale = Locale(identifier: "en_US_POSIX")
+        return f.string(from: d)
     }
 }
 

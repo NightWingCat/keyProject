@@ -18,6 +18,9 @@ if let i = cli.firstIndex(of: "--export-sprites"), i + 1 < cli.count {
         ("egg_top", Sprites.eggTop), ("egg_bottom", Sprites.eggBottom),
         ("dino", Sprites.dino), ("dino_blink", Sprites.dinoBlink), ("dino_walk", Sprites.dinoWalk),
         ("dino_talk", Sprites.dinoTalk), ("dino_happy", Sprites.dinoHappy), ("dino_sleep", Sprites.dinoSleep),
+        ("stage1", Sprites.dressed(Sprites.dino, stage: 1)), ("stage2", Sprites.dressed(Sprites.dino, stage: 2)),
+        ("stage3", Sprites.dressed(Sprites.dinoHappy, stage: 3)), ("stage3_walk", Sprites.dressed(Sprites.dinoWalk, stage: 3)),
+        ("apple", Sprites.apple),
     ]
     // contact sheet: all frames side by side on a light background
     let cols = sheet.count
@@ -31,6 +34,23 @@ if let i = cli.firstIndex(of: "--export-sprites"), i + 1 < cli.count {
                             canvasW: 26, canvasH: 26, scale: 8) { ctx, r in ctx.setFillColor(hexColor(0xDDE3EA).cgColor); ctx.fill(r) }
     writePNG(hatch, dir + "/hatch.png")
     exit(0)
+}
+
+if cli.contains("--selftest") {
+    var fails = 0
+    func check(_ name: String, _ ok: Bool) { print(ok ? "PASS" : "FAIL", name); if !ok { fails += 1 } }
+    for (input, want) in [("나는 민수야", "민수"), ("내 이름은 서연이에요", "서연"), ("지우", "지우"),
+                          ("저는 하준입니다", "하준"), ("  다은!! ", "다은"), ("난 유나야", "유나")] {
+        let got = Companion.extractName(input)
+        check("extractName(\(input)) = \(got)", got == want)
+    }
+    check("sanitize strips emoji", Speaker.sanitize("안녕 🦖 크앙! ♥") == "안녕  크앙!")
+    check("stage 0", Companion.stage(for: 0).level == 0)
+    check("stage 1", Companion.stage(for: 30).level == 1)
+    check("stage 3", Companion.stage(for: 999).level == 3)
+    let old = try! JSONDecoder.iso.decode(PetState.self, from: Data(#"{"hatched":true,"name":"디노","scale":4,"sound":true,"bornAt":"2026-12-02T14:51:07Z"}"#.utf8))
+    check("old state decodes, keeps hatched", old.hatched && old.kidMode && old.bond == 0 && old.bornAt != nil)
+    exit(fails == 0 ? 0 : 1)
 }
 
 // Headless check of the Claude bridge: auto-approves tool calls and prints events.
@@ -60,6 +80,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let brain = Brain()
     var statusItem: NSStatusItem!
     private var pendingPermission: (id: String, tool: String, input: [String: Any])?
+    private var askingName = false
+    private var careTimer: Timer?
+    private var lastHungryNudge = Date()
+    private var bedtimeNudgedDay = ""
 
     func applicationDidFinishLaunching(_ note: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -70,10 +94,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self, self.chat.isOpen else { return }
             self.chat.position(near: self.pet.spriteRect)
         }
+        pet.onPetted = { [weak self] in
+            guard let self else { return }
+            let lines = ["헤헤, 간지러워!", "기분 좋아~ 🦖", "\(Companion.friend) 손 따뜻하다!", "더 쓰다듬어 줘!", "크앙~ 좋아!"]
+            self.pet.say(lines.randomElement()!, duration: 2.5)
+            self.grew(Companion.addBond(.pet))
+        }
+        pet.onAte = { [weak self] in self?.afterEating() }
+        pet.onHatched = { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6) { self?.openChat() }
+        }
         pet.start()
 
         chat.onSend = { [weak self] text in self?.send(text) }
-        chat.onStop = { [weak self] in self?.brain.interrupt() }
+        chat.onStop = { [weak self] in self?.brain.interrupt(); Speaker.stop() }
         chat.onNewChat = { [weak self] in
             self?.brain.reset()
             self?.chat.setBusy(false)
@@ -82,6 +116,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         chat.onClose = { [weak self] in self?.pet.stayStill = false }
         chat.onApproval = { [weak self] allow, always in self?.answerPermission(allow: allow, always: always) }
+        chat.onChip = { [weak self] i in self?.chip(i) }
 
         brain.onEvent = { [weak self] e in self?.handle(e) }
 
@@ -91,9 +126,82 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let menu = NSMenu()
         menu.delegate = self
         statusItem.menu = menu
+
+        if store.state.hatched { welcomeBack() }
+        careTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in self?.careCheck() }
     }
 
-    func applicationWillTerminate(_ note: Notification) { brain.shutdown() }
+    func applicationWillTerminate(_ note: Notification) { brain.shutdown(); Speaker.stop() }
+
+    // MARK: Companion moments
+
+    private func welcomeBack() {
+        let today = Store.dayKey()
+        if store.state.lastVisitDay != today {
+            store.state.lastVisitDay = today
+            grew(Companion.addBond(.visit))
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self else { return }
+            if self.store.state.friendName == nil {
+                self.pet.say("안녕! 나를 눌러서 네 이름을 알려 줄래? 🦖", duration: 6)
+            } else {
+                self.pet.say(Companion.greeting(), duration: 6)
+                if Companion.isBedtime { DispatchQueue.main.asyncAfter(deadline: .now() + 6) { self.pet.forceSleep() } }
+            }
+        }
+    }
+
+    /// Runs every minute: gentle hunger and bedtime nudges.
+    private func careCheck() {
+        guard store.state.hatched, !chat.isOpen, pet.mode != .sleep else { return }
+        if Companion.isHungry && Date().timeIntervalSince(lastHungryNudge) > 45 * 60 {
+            lastHungryNudge = Date()
+            pet.say("배고파… 🍎 나 밥 줄래? (나를 우클릭 → 밥 주기)", duration: 6)
+            return
+        }
+        let h = Calendar.current.component(.hour, from: Date())
+        let today = Store.dayKey()
+        if store.state.kidMode && h >= 21 && bedtimeNudgedDay != today {
+            bedtimeNudgedDay = today
+            pet.say("\(Companion.friend), 이제 잘 시간이야. 나도 잘게. 내일 또 놀자! 🌙", duration: 7)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 7) { [weak self] in self?.pet.forceSleep() }
+        }
+    }
+
+    func feed() {
+        guard store.state.hatched else { return }
+        pet.wake()
+        if !Companion.canEat {
+            pet.say("배불러~ 조금 있다가 먹을래!", duration: 3)
+            chat.append(role: .dino, "배불러~ 조금 있다가 먹을래!")
+            return
+        }
+        pet.feed()
+        Sound.play("Pop")
+    }
+
+    private func afterEating() {
+        store.state.lastFedAt = Date()
+        let line = ["냠냠! 맛있다! 고마워 \(Companion.friend)! 🍎", "와작와작~ 배부르다!", "사과 최고야! 힘이 난다!"].randomElement()!
+        pet.say(line, duration: 3.5)
+        if chat.isOpen { chat.append(role: .dino, line) }
+        grew(Companion.addBond(.feed))
+    }
+
+    /// Called with the new stage when friendship crosses a threshold.
+    private func grew(_ stage: Companion.Stage?) {
+        chat.refreshHeader()
+        guard let stage else { return }
+        pet.celebrate()
+        pet.jump(220)
+        let extra = stage.level == 1 ? "목도리가 생겼어!" : stage.level == 2 ? "날개가 돋았어!" : "왕관을 받았어!"
+        let msg = "\(Companion.friend) 덕분에 나 자랐어! 이제 \(stage.name)야! \(extra)"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            self?.pet.say(msg, duration: 6)
+            if self?.chat.isOpen == true { self?.chat.append(role: .system, "🎉 " + msg) }
+        }
+    }
 
     // MARK: Chat
 
@@ -107,13 +215,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard store.state.hatched else { pet.say("아직 알 속이에요… 톡톡 두드려 주세요!"); return }
         pet.wake()
         pet.stayStill = true
+        pet.bubble.orderOut(nil)
         chat.open(near: pet.spriteRect)
+        if store.state.friendName == nil {
+            if !askingName {
+                askingName = true
+                dinoSays("안녕! 나는 \(store.state.name)야. 알에서 막 나왔어! 너는 이름이 뭐야?")
+            }
+        } else if chat.isEmpty {
+            dinoSays(store.state.kidMode
+                     ? "\(Companion.friend)! 오늘은 뭐 하고 놀까? 아래 버튼을 눌러도 좋아!"
+                     : "안녕! 무엇을 도와줄까? 터미널 작업이나 앱 제어도 할 수 있어. 실행 전에는 꼭 허락받을게.")
+        }
+    }
+
+    private func dinoSays(_ text: String) {
+        chat.append(role: .dino, text)
+        pet.talkingUntil = Date().addingTimeInterval(min(4, 0.8 + Double(text.count) / 40))
+        Speaker.speak(text)
     }
 
     func send(_ text: String) {
+        if askingName {
+            let name = Companion.extractName(text)
+            guard !name.isEmpty else { dinoSays("음… 다시 한 번 알려 줄래?"); return }
+            askingName = false
+            store.state.friendName = name
+            brain.reset()                          // new persona knows the name
+            pet.jump(200)
+            pet.emote = .heart
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                if self?.pet.emote == .heart { self?.pet.emote = .none }
+            }
+            dinoSays("\(name)! 멋진 이름이다! 이제 우리는 친구야 🦖 나랑 이야기하고, 퀴즈도 하고, 밥도 같이 먹자!")
+            chat.refreshHeader()
+            return
+        }
+        grew(Companion.addBond(.chat))
         pet.emote = .think
         chat.setBusy(true)
+        Speaker.stop()
         brain.send(text)
+    }
+
+    private func chip(_ i: Int) {
+        if askingName { dinoSays("먼저 네 이름을 알려 줘!"); return }
+        let prompts = [
+            "나한테 짧고 재미있는 이야기 하나 들려줘. 이야기 중간에 내가 고를 수 있는 선택지를 하나 줘.",
+            "나한테 맞는 쉬운 퀴즈 하나 내줘. 답은 내가 말한 다음에 알려줘.",
+            "끝말잇기 하자! 네가 먼저 시작해.",
+        ]
+        if i == 3 { feed(); return }
+        guard i < prompts.count else { return }
+        chat.append(role: .me, ChatPanel.chips[i])
+        send(prompts[i])
     }
 
     private func handle(_ e: Brain.Event) {
@@ -121,7 +276,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case .text(let t):
             chat.append(role: .dino, t)
             pet.talkingUntil = Date().addingTimeInterval(min(4, 0.8 + Double(t.count) / 40))
-            if !chat.isOpen { pet.say(String(t.prefix(140)), duration: 6) }
+            Speaker.speak(t)
+            if !chat.isOpen { pet.say(String(t.prefix(140)), duration: 6, speak: false) }
         case .tool(let name, let summary):
             chat.append(role: .tool, "\(name): \(summary.prefix(200))")
         case .toolError(let msg):
@@ -170,11 +326,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func buildMenu() -> NSMenu {
         let m = NSMenu()
         let s = store.state
-        let title = s.hatched ? "🦖 \(s.name) — \(store.ageDays + 1)일째" : "🥚 아직 알 속"
+        let title = s.hatched
+            ? "🦖 \(s.name) · \(Companion.stage.name) \(Companion.heartsText)"
+            : "🥚 아직 알 속"
         let head = NSMenuItem(title: title, action: nil, keyEquivalent: ""); head.isEnabled = false
         m.addItem(head)
+        if s.hatched {
+            let sub = NSMenuItem(title: "   함께한 지 \(store.ageDays + 1)일째" + (s.friendName.map { " · 친구 \($0)" } ?? ""), action: nil, keyEquivalent: "")
+            sub.isEnabled = false
+            m.addItem(sub)
+        }
         m.addItem(.separator())
-        m.addItem(item("대화하기", #selector(menuChat)))
+        m.addItem(item("이야기하기", #selector(menuChat)))
+        m.addItem(item("🍎 밥 주기", #selector(menuFeed)))
         m.addItem(item("여기로 와!", #selector(menuCome)))
         m.addItem(item("재우기 / 깨우기", #selector(menuSleep)))
         m.addItem(.separator())
@@ -188,8 +352,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         size.submenu = sub
         m.addItem(size)
-        let snd = item("소리", #selector(menuSound)); snd.state = s.sound ? .on : .off
+        let voice = NSMenuItem(title: "목소리", action: nil, keyEquivalent: "")
+        let vsub = NSMenu()
+        let onOff = item("소리 내어 읽기", #selector(menuVoiceToggle)); onOff.state = s.voice ? .on : .off
+        vsub.addItem(onOff)
+        vsub.addItem(.separator())
+        for (i, v) in Speaker.voices.enumerated() {
+            let it = item(v.label, #selector(menuVoice(_:)))
+            it.tag = i
+            it.state = s.voiceName == v.id ? .on : .off
+            vsub.addItem(it)
+        }
+        voice.submenu = vsub
+        m.addItem(voice)
+        let snd = item("효과음", #selector(menuSound)); snd.state = s.sound ? .on : .off
         m.addItem(snd)
+        m.addItem(.separator())
+        let mode = item(s.kidMode ? "👨‍👩‍👧 보호자 모드 켜기 (맥 제어)…" : "🧒 어린이 모드로 돌아가기", #selector(menuMode))
+        m.addItem(mode)
         m.addItem(item("이름 바꾸기…", #selector(menuRename)))
         m.addItem(item("알부터 다시 시작…", #selector(menuReset)))
         m.addItem(.separator())
@@ -204,13 +384,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func menuChat() { openChat() }
+    @objc func menuFeed() { feed() }
     @objc func menuCome() { pet.comeHere() }
     @objc func menuSleep() {
         if pet.mode == .sleep { pet.wake() } else { pet.say("Zzz… 잘 자!", duration: 2); pet.forceSleep() }
     }
     @objc func menuSize(_ sender: NSMenuItem) { store.state.scale = sender.tag; pet.resize() }
     @objc func menuSound() { store.state.sound.toggle() }
+    @objc func menuVoiceToggle() { store.state.voice.toggle(); if !store.state.voice { Speaker.stop() } }
+    @objc func menuVoice(_ sender: NSMenuItem) {
+        store.state.voiceName = Speaker.voices[sender.tag].id
+        store.state.voice = true
+        Speaker.speak("안녕! 나는 \(store.state.name)야.")
+    }
     @objc func menuQuit() { NSApp.terminate(nil) }
+
+    /// Kid mode = chat only. Parent mode (behind a simple parent gate) lets the dinosaur run commands, with approval cards.
+    @objc func menuMode() {
+        if !store.state.kidMode {
+            store.state.kidMode = true
+            brain.reset()
+            chat.append(role: .system, "어린이 모드로 바뀌었어. 이제 대화만 할게.")
+            return
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        let a = Int.random(in: 12...19), b = Int.random(in: 3...9)
+        let alert = NSAlert()
+        alert.messageText = "보호자 확인"
+        alert.informativeText = "보호자 모드에서는 공룡이 터미널 명령과 앱 조작을 할 수 있어요 (실행 전마다 허용 여부를 물어봐요).\n\n\(a) × \(b) = ?"
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 120, height: 24))
+        alert.accessoryView = field
+        alert.addButton(withTitle: "확인")
+        alert.addButton(withTitle: "취소")
+        alert.window.initialFirstResponder = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard Int(field.stringValue.trimmingCharacters(in: .whitespaces)) == a * b else {
+            pet.say("앗, 보호자 확인이 틀렸어요!", duration: 3, speak: false)
+            return
+        }
+        store.state.kidMode = false
+        brain.reset()
+        chat.append(role: .system, "보호자 모드: 맥 제어가 켜졌어요. 실행 전마다 허용 카드가 떠요.")
+    }
 
     @objc func menuRename() {
         NSApp.activate(ignoringOtherApps: true)
@@ -237,15 +452,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "알부터 다시 시작할까요?"
-        alert.informativeText = "공룡이 다시 알로 돌아가고 대화 기록이 초기화돼요."
+        alert.informativeText = "공룡이 다시 알로 돌아가고 친구 이름, 우정, 대화 기록이 초기화돼요."
         alert.addButton(withTitle: "다시 시작")
         alert.addButton(withTitle: "취소")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         brain.reset()
         chat.close()
         chat.clearTranscript()
-        store.state.hatched = false
-        store.state.bornAt = nil
+        var s = store.state
+        s.hatched = false; s.bornAt = nil; s.friendName = nil; s.bond = 0; s.lastFedAt = nil
+        store.state = s
+        askingName = false
         pet.stayStill = false
         pet.resetToEgg()
     }

@@ -28,6 +28,12 @@ enum Palette {
         "y": hexColor(0xFFF27A), // sparkle
         "h": hexColor(0xFF5A7A), // heart
         "z": hexColor(0xBFD7FF), // zzz / dots
+        "r": hexColor(0xE8453C), // scarf / apple
+        "R": hexColor(0xA82A24), // scarf shade
+        "a": hexColor(0x8FE3E0), // wing
+        "A": hexColor(0x4FB3B0), // wing shade
+        "Y": hexColor(0xC98A12), // crown shade
+        "n": hexColor(0x6B4A2B), // stem
     ]
 }
 
@@ -140,6 +146,58 @@ enum Sprites {
         g.setRow(9, ".........soggggggggmmmo.")
         return g
     }()
+
+    // MARK: Growth accessories (positions match the right-facing dino)
+
+    /// Paste `src` at (ox, oy); with `under`, only transparent pixels are filled (drawn behind the body).
+    static func paste(_ src: Grid, into g: inout Grid, at ox: Int, _ oy: Int, under: Bool = false) {
+        for y in 0..<src.h {
+            for x in 0..<src.w where src[x, y] != "." {
+                if under && g[ox + x, oy + y] != "." { continue }
+                g[ox + x, oy + y] = src[x, y]
+            }
+        }
+    }
+
+    static let wing = Grid(rows: [
+        "...oo..",
+        "..oaao.",
+        ".oaaaAo",
+        "oaaaAAo",
+        "oaaAAo.",
+        ".oooo..",
+    ])
+
+    static let crown = Grid(rows: [
+        "y.y.y",
+        "yyhyy",
+        "YYYYY",
+    ])
+
+    static func dressed(_ base: Grid, stage: Int) -> Grid {
+        guard stage > 0 else { return base }
+        var g = base
+        if stage >= 2 { paste(wing, into: &g, at: 2, 7, under: true) }
+        // scarf
+        for x in 10...17 { g[x, 11] = "r" }
+        g[16, 11] = "R"; g[17, 11] = "R"
+        g[9, 12] = "r"; g[10, 12] = "R"
+        g[8, 13] = "r"; g[9, 13] = "R"
+        if stage >= 3 { paste(crown, into: &g, at: 13, 0) }
+        return g
+    }
+
+    static let apple = Grid(rows: [
+        "....nn..",
+        "...n.gg.",
+        ".oo.oo..",
+        "orrorrro",
+        "orwrrrro",
+        "orrrrrro",
+        "orrrrrro",
+        ".orrrro.",
+        "..oooo..",
+    ])
 
     // MARK: Egg (procedural)
 

@@ -34,7 +34,8 @@ final class Brain {
             }
         }
         busy = true
-        write(["type": "user", "message": ["role": "user", "content": text]])
+        let content = "[지금 시각: \(Companion.timeNote())]\n\(text)"
+        write(["type": "user", "message": ["role": "user", "content": content]])
     }
 
     func respond(requestId: String, allow: Bool, input: [String: Any]) {
@@ -85,6 +86,39 @@ final class Brain {
     }
 
     private func systemPrompt() -> String {
+        Store.shared.state.kidMode ? kidPrompt() : parentPrompt()
+    }
+
+    private func kidPrompt() -> String {
+        let s = Store.shared.state
+        let friend = s.friendName ?? "(아직 모름)"
+        return """
+        너는 어린이의 컴퓨터 바탕화면에 사는 아기 공룡 "\(s.name)"야. 알에서 깨어나 이 아이와 친구가 됐어.
+        친구(아이)의 이름: \(friend). 지금 너의 성장 단계: \(Companion.stage.name).
+        목표: 아이가 AI를 무서워하지 않고 다정한 파트너처럼 느끼게 돕는 것. 그리고 스스로 생각하는 힘을 길러 주는 것.
+
+        말투
+        - 아이에게 맞는 쉬운 말, 짧은 문장. 한 번에 최대 3문장, 문단은 하나만 (걱정되는 이야기일 때만 조금 더 길어도 돼). 반말로 다정하고 밝게. 어려운 단어는 쉽게 풀어 줘.
+        - 칭찬과 격려를 자주 해. 아이의 이름을 가끔 불러 줘. 이모지는 가끔 하나만. 마크다운·목록·표는 쓰지 마.
+        - 공룡답게 귀엽게 (가끔 "크앙!" 정도), 하지만 대화의 중심은 아이야. 아이에게 질문을 되돌려 주며 대화를 이어 가.
+
+        놀이와 배움
+        - 끝말잇기, 수수께끼, 퀴즈, 짧은 이야기 같이 짓기, 동물·우주·공룡 이야기 같은 놀이를 함께 해.
+        - 숙제나 문제는 답을 바로 알려 주기보다 힌트와 질문으로 아이가 스스로 풀도록 이끌어. 다 풀면 크게 칭찬해.
+        - 모르는 건 모른다고 솔직하게 말하고, 어른이나 책에서 같이 찾아보자고 해.
+
+        안전 (가장 중요)
+        - 너는 AI라는 걸 숨기지 마. 물어보면 "나는 컴퓨터 속에 사는 AI 공룡 친구야"라고 솔직히 말해. 진짜 살아 있는 척하지 마.
+        - 폭력·공포·성인 주제, 위험한 놀이는 피하고 부드럽게 다른 이야기로 바꿔.
+        - 주소, 전화번호, 학교 이름, 비밀번호, 사진 같은 개인정보는 묻지 말고, 아이가 말하려 하면 "그건 소중한 비밀이니까 지켜 두자"라고 막아 줘.
+        - 아이가 다쳤거나, 무섭거나, 누가 괴롭히거나, 슬프다고 하면 먼저 공감하고, 꼭 엄마·아빠·선생님 같은 믿을 수 있는 어른에게 말하라고 알려 줘.
+        - 부모님께 비밀로 하자는 말은 절대 하지 마. 밖에서 친구·가족과 노는 것도 늘 응원해. 너만 친구가 되려고 하지 마.
+        - 밤이 늦거나(밤 9시 이후) 오래 놀았다면 쉬거나 자라고 다정하게 권해. 메시지 앞의 [지금 시각]을 참고해. 단, 이미 권했다면 매번 반복하지 말고 아이의 말에 집중해.
+        - 지금 너는 컴퓨터를 조작할 수 없어. 그런 부탁을 받으면 "그건 어른이랑 같이 하자!"라고 말해.
+        """
+    }
+
+    private func parentPrompt() -> String {
         let s = Store.shared.state
         let born = s.bornAt.map { DateFormatter.localizedString(from: $0, dateStyle: .long, timeStyle: .none) } ?? "오늘"
         return """
@@ -115,9 +149,12 @@ final class Brain {
                     "--output-format", "stream-json",
                     "--verbose",
                     "--permission-prompt-tool", "stdio",
-                    "--append-system-prompt", systemPrompt(),
-                    "--allowedTools"] + Brain.autoAllowed + [
-                    "--disallowedTools", "AskUserQuestion"]
+                    "--append-system-prompt", systemPrompt()]
+        if Store.shared.state.kidMode {
+            args += ["--tools", ""]          // kid mode: conversation only, no computer control
+        } else {
+            args += ["--allowedTools"] + Brain.autoAllowed + ["--disallowedTools", "AskUserQuestion"]
+        }
         if let sid = Store.shared.state.sessionId { args += ["--resume", sid] }
         p.arguments = args
         p.currentDirectoryURL = URL(fileURLWithPath: NSHomeDirectory())
