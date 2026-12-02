@@ -68,6 +68,13 @@ struct Grid {
         for (x, ch) in row.enumerated() where x < w { self[x, y] = ch }
     }
 
+    /// Rotated a quarter turn counter-clockwise (right side ends up on top).
+    func rotatedCCW() -> Grid {
+        var g = Grid(w: h, h: w)
+        for y in 0..<h { for x in 0..<w { g[y, w - 1 - x] = self[x, y] } }
+        return g
+    }
+
     func filtered(_ keep: (Int, Int) -> Bool) -> Grid {
         var g = self
         for y in 0..<h { for x in 0..<w where !keep(x, y) { g[x, y] = "." } }

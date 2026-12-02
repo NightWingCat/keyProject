@@ -19,6 +19,7 @@ struct PetState: Codable {
     var petToday = 0
     var chatBondToday = 0
     var lastVisitDay = ""
+    var roam = true           // hop onto other windows
 
     init() {}
 
@@ -42,6 +43,7 @@ struct PetState: Codable {
         petToday = try c.decodeIfPresent(Int.self, forKey: .petToday) ?? d.petToday
         chatBondToday = try c.decodeIfPresent(Int.self, forKey: .chatBondToday) ?? d.chatBondToday
         lastVisitDay = try c.decodeIfPresent(String.self, forKey: .lastVisitDay) ?? d.lastVisitDay
+        roam = try c.decodeIfPresent(Bool.self, forKey: .roam) ?? d.roam
     }
 }
 

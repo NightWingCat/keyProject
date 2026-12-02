@@ -20,7 +20,7 @@ if let i = cli.firstIndex(of: "--export-sprites"), i + 1 < cli.count {
         ("dino_talk", Sprites.dinoTalk), ("dino_happy", Sprites.dinoHappy), ("dino_sleep", Sprites.dinoSleep),
         ("stage1", Sprites.dressed(Sprites.dino, stage: 1)), ("stage2", Sprites.dressed(Sprites.dino, stage: 2)),
         ("stage3", Sprites.dressed(Sprites.dinoHappy, stage: 3)), ("stage3_walk", Sprites.dressed(Sprites.dinoWalk, stage: 3)),
-        ("apple", Sprites.apple),
+        ("apple", Sprites.apple), ("climb", Sprites.dressed(Sprites.dinoWalk, stage: 1).rotatedCCW()),
     ]
     // contact sheet: all frames side by side on a light background
     let cols = sheet.count
@@ -401,7 +401,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         voice.submenu = vsub
         m.addItem(voice)
         let snd = item("효과음", #selector(menuSound)); snd.state = s.sound ? .on : .off
+        let rm = item("창 위로 놀러 가기", #selector(menuRoam)); rm.state = s.roam ? .on : .off
         m.addItem(snd)
+        m.addItem(rm)
         m.addItem(.separator())
         let mode = item(s.kidMode ? "👨‍👩‍👧 보호자 모드 켜기 (맥 제어)…" : "🧒 어린이 모드로 돌아가기", #selector(menuMode))
         m.addItem(mode)
@@ -426,6 +428,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     @objc func menuSize(_ sender: NSMenuItem) { store.state.scale = sender.tag; pet.resize() }
     @objc func menuSound() { store.state.sound.toggle() }
+    @objc func menuRoam() { store.state.roam.toggle(); if !store.state.roam { pet.comeHere() } }
     @objc func menuVoiceToggle() { store.state.voice.toggle(); if !store.state.voice { Speaker.stop() } }
     @objc func menuVoice(_ sender: NSMenuItem) {
         store.state.voiceName = Speaker.voices[sender.tag].id

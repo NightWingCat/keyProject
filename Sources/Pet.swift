@@ -6,7 +6,7 @@ let canvasH = 30
 let spriteX = 4.0
 let spriteY = 6.0
 
-enum Mode { case egg, hatching, idle, walk, sleep, drag, air, eat }
+enum Mode { case egg, hatching, idle, walk, sleep, drag, air, eat, climb }
 enum Emote { case none, think, bang, heart, sleep }
 
 // MARK: - Windows
@@ -158,6 +158,12 @@ final class PetController: NSObject {
     private var modeTime: TimeInterval = 0
     private var idleFor: TimeInterval = 3
     private var walkTarget: CGFloat = 0
+    private var platforms: [Platform] = []
+    private var standing: Platform?        // the surface the dino is on (nil while airborne)
+    private var lastScan: TimeInterval = -1
+    private var climbAfterWalk = false
+    private var climbRight = true
+    private var climbTop: CGFloat = 0
     private var lastInteraction = Date()
     private var clock: TimeInterval = 0
     private var timer: Timer?
@@ -198,8 +204,7 @@ final class PetController: NSObject {
         let size = NSSize(width: CGFloat(canvasW) * s, height: CGFloat(canvasH) * s)
         window.setContentSize(size)
         view.frame = NSRect(origin: .zero, size: size)
-        pos.y = max(pos.y, groundY())
-        if mode != .drag && mode != .air { pos.y = groundY() }
+        if mode != .drag && mode != .air && mode != .climb { pos.y = standY(standing) }
         window.setFrameOrigin(pos)
         view.needsDisplay = true
     }
@@ -216,6 +221,52 @@ final class PetController: NSObject {
     }
 
     private func groundY() -> CGFloat { currentScreen().visibleFrame.minY - CGFloat(scale) }
+
+    /// Window origin y while standing on `p`.
+    private func standY(_ p: Platform?) -> CGFloat { (p?.y ?? currentScreen().visibleFrame.minY) - CGFloat(scale) }
+    private var feetX: CGFloat { pos.x + CGFloat(spriteX + 12) * CGFloat(scale) }
+    private func floorPlatform() -> Platform {
+        let vf = currentScreen().visibleFrame
+        return Platform(win: -1, minX: vf.minX, maxX: vf.maxX, y: vf.minY, winX: vf.minX)
+    }
+
+    /// Re-reads the screen floors and the tops of other apps' windows, and keeps the dino riding
+    /// the window it stands on (or falling when that window moves away or closes).
+    private func rescan() {
+        platforms = Platforms.scan(dinoHeight: 26 * CGFloat(scale))
+        guard let cur = standing, mode != .air, mode != .drag, mode != .climb else { return }
+        if cur.win == -1 { standing = platforms.first(where: { $0.win == -1 && $0.contains(feetX) }) ?? floorPlatform(); return }
+        let dx = (platforms.first(where: { $0.win == cur.win })?.winX ?? cur.winX) - cur.winX
+        let fx = feetX + dx
+        if let p = platforms.filter({ $0.win == cur.win && $0.contains(fx) }).min(by: { abs($0.y - cur.y) < abs($1.y - cur.y) }) {
+            pos.x += dx
+            standing = p
+        } else {
+            standing = nil          // the window went away: fall
+            vy = 0; vx = 0
+            if mode != .hatching && mode != .egg { setMode(.air) }
+        }
+    }
+
+    /// Ballistic hop onto another surface.
+    private func hop(to p: Platform) {
+        let s = CGFloat(scale)
+        // land somewhere near, not across the whole screen
+        let lo = max(p.minX + 12 * s, feetX - 110 * s), hi = min(p.maxX - 12 * s, feetX + 110 * s)
+        guard p.maxX - p.minX > 24 * s else { return }
+        let targetFeet = hi > lo ? CGFloat.random(in: lo...hi) : min(max(feetX, p.minX + 12 * s), p.maxX - 12 * s)
+        let dx = targetFeet - feetX
+        let dy = standY(p) - pos.y
+        let g = 900 * s / 4
+        var t = min(1.4, max(0.7, 0.6 + abs(dx) / (220 * s)))
+        if dy > 0 { t = max(t, (2 * dy / g).squareRoot() * 1.35) }
+        vx = dx / t
+        vy = (dy + 0.5 * g * t * t) / t
+        facingRight = dx >= 0
+        standing = nil
+        setMode(.air)
+        Sound.play("Bottle")
+    }
 
     // MARK: Speech
 
@@ -245,7 +296,8 @@ final class PetController: NSObject {
         guard mode != .egg && mode != .hatching && mode != .eat else { return }
         lastInteraction = Date()
         facingRight = true
-        pos.y = groundY()
+        if standing == nil { standing = floorPlatform() }
+        pos.y = standY(standing)
         setMode(.eat)
     }
 
@@ -286,11 +338,12 @@ final class PetController: NSObject {
 
     func endDrag() {
         guard mode == .drag else { return }
-        vy = 0
+        vy = 0; vx = 0
+        standing = nil
         setMode(.air)
     }
 
-    func jump(_ v: CGFloat) { vy = v * CGFloat(scale) / 4; setMode(.air) }
+    func jump(_ v: CGFloat) { vy = v * CGFloat(scale) / 4; vx = 0; standing = nil; setMode(.air) }
 
     func wake() { if mode == .sleep { setMode(.idle) }; lastInteraction = Date() }
 
@@ -305,6 +358,7 @@ final class PetController: NSObject {
         crack = 0
         eggTimer = 0
         setMode(.egg)
+        standing = floorPlatform()
         pos.y = groundY()
         window.setFrameOrigin(pos)
         say("다시 알이 됐어요… 톡톡 두드려 주세요.", duration: 5)
@@ -315,7 +369,8 @@ final class PetController: NSObject {
         pos = NSPoint(x: vf.midX - window.frame.width / 2, y: vf.midY)
         window.setFrameOrigin(pos)
         window.orderFrontRegardless()
-        vy = 0
+        vy = 0; vx = 0
+        standing = nil
         if mode != .egg && mode != .hatching { setMode(.air) }
     }
 
@@ -332,7 +387,8 @@ final class PetController: NSObject {
         modeTime += dt
         let s = CGFloat(scale)
         let vf = currentScreen().visibleFrame
-        let ground = groundY()
+        if standing == nil && mode != .air && mode != .drag && mode != .climb { standing = floorPlatform() }
+        if clock - lastScan > 0.5 { lastScan = clock; rescan() }
 
         switch mode {
         case .egg:
@@ -357,10 +413,23 @@ final class PetController: NSObject {
             if stayStill { modeTime = 0; break }
             if Date().timeIntervalSince(lastInteraction) > 120 && emote == .none { setMode(.sleep); break }
             if modeTime > idleFor {
-                if Double.random(in: 0...1) < 0.6 {
-                    let minX = vf.minX - CGFloat(spriteX) * s
-                    let maxX = vf.maxX - window.frame.width + CGFloat(spriteX) * s
-                    walkTarget = CGFloat.random(in: minX...max(minX, maxX))
+                let r = Double.random(in: 0...1)
+                let onFloor = (standing?.win ?? -1) == -1
+                if r < 0.3, Store.shared.state.roam, Date() > talkingUntil, let p = hopCandidate() {
+                    hop(to: p)
+                } else if r < 0.42, onFloor, Store.shared.state.roam, Date() > talkingUntil {
+                    // walk to the nearer screen edge and climb the wall
+                    climbRight = feetX > vf.midX
+                    walkTarget = climbRight ? vf.maxX - CGFloat(spriteX + 24) * s : vf.minX - CGFloat(spriteX) * s
+                    facingRight = climbRight
+                    climbAfterWalk = true
+                    setMode(.walk)
+                } else if r < 0.75 {
+                    let plat = standing ?? floorPlatform()
+                    let half = CGFloat(spriteX + 12) * s
+                    let minX = max(vf.minX - CGFloat(spriteX) * s, plat.minX + 8 * s - half)
+                    let maxX = min(vf.maxX - window.frame.width + CGFloat(spriteX) * s, plat.maxX - 8 * s - half)
+                    walkTarget = CGFloat.random(in: min(minX, maxX)...max(minX, maxX))
                     facingRight = walkTarget > pos.x
                     setMode(.walk)
                 } else {
@@ -369,21 +438,53 @@ final class PetController: NSObject {
                 }
             }
         case .walk:
-            if stayStill { setMode(.idle); break }
+            if stayStill { climbAfterWalk = false; setMode(.idle); break }
             let speed = 9 * s
             let step = speed * CGFloat(dt)
-            if abs(walkTarget - pos.x) <= step { pos.x = walkTarget; setMode(.idle) }
+            if abs(walkTarget - pos.x) <= step {
+                pos.x = walkTarget
+                if climbAfterWalk {
+                    climbAfterWalk = false
+                    climbTop = pos.y + CGFloat.random(in: 0.25...0.65) * vf.height
+                    standing = nil
+                    setMode(.climb)
+                } else { setMode(.idle) }
+            }
             else { pos.x += walkTarget > pos.x ? step : -step }
+        case .climb:
+            if stayStill { break }
+            if pos.y < climbTop {
+                pos.y = min(climbTop, pos.y + 10 * s * CGFloat(dt))
+                modeTime = 0
+            } else if modeTime > 2.2 {      // look around, then leap off the wall
+                vx = (climbRight ? -1 : 1) * 110 * s / 4
+                vy = 140 * s / 4
+                facingRight = !climbRight
+                setMode(.air)
+                Sound.play("Bottle")
+            }
         case .sleep:
             if emote != .none && emote != .sleep { setMode(.idle) }
         case .drag:
             break
         case .air:
+            let oldY = pos.y
             vy -= 900 * s / 4 * CGFloat(dt)
             pos.y += vy * CGFloat(dt)
-            if pos.y <= ground {
-                pos.y = ground
-                if vy < -260 * s / 4 { vy = -vy * 0.3 } else { vy = 0; setMode(.idle) }
+            pos.x += vx * CGFloat(dt)
+            if vx != 0 { facingRight = vx > 0 }
+            if vy <= 0 {
+                let fx = feetX
+                let surfaces = platforms.isEmpty ? [floorPlatform()] : platforms
+                if let land = surfaces.filter({ $0.contains(fx) && standY($0) <= oldY + 0.5 && standY($0) >= pos.y })
+                                      .max(by: { $0.y < $1.y }) {
+                    pos.y = standY(land)
+                    standing = land
+                    vx = 0
+                    if vy < -260 * s / 4 && land.win == -1 { vy = -vy * 0.3; standing = nil } else { vy = 0; setMode(.idle) }
+                } else if pos.y < groundY() - 400 * s / 4 {   // fell past every surface (screen gap)
+                    pos.y = groundY(); standing = floorPlatform(); vy = 0; vx = 0; setMode(.idle)
+                }
             }
         }
 
@@ -391,11 +492,31 @@ final class PetController: NSObject {
         let minX = vf.minX - CGFloat(spriteX) * s
         let maxX = vf.maxX - window.frame.width + CGFloat(spriteX) * s
         if mode != .drag { pos.x = max(minX, min(pos.x, maxX)) }
-        if mode != .drag && mode != .air { pos.y = ground }
+        if mode != .drag && mode != .air && mode != .climb { pos.y = standY(standing) }
 
+        if Platforms.trace, Int(clock * 30) % 30 == 0 {
+            print(String(format: "trace t=%.0f mode=%@ x=%.0f y=%.0f on=%d plats=%d", clock, "\(mode)", pos.x, pos.y, standing?.win ?? -2, platforms.count))
+            fflush(stdout)
+        }
         if window.frame.origin != pos { window.setFrameOrigin(pos); onMoved?() }
         if bubble.isVisible { bubble.follow(spriteRect) }
         view.needsDisplay = true
+    }
+
+    private func hopCandidate() -> Platform? {
+        let s = CGFloat(scale)
+        let here = standing
+        let list = platforms.filter { p in
+            if let h = here, h.win == p.win, abs(h.y - p.y) < 1 { return false }
+            let dy = standY(p) - pos.y
+            let mid = (p.minX + p.maxX) / 2
+            return dy < 110 * s && abs(mid - feetX) < 260 * s && p.maxX - p.minX > 30 * s
+        }
+        // being up on a window: sometimes just go back down to the floor
+        if let h = here, h.win != -1, Double.random(in: 0...1) < 0.35 {
+            return platforms.first(where: { $0.win == -1 && $0.contains(feetX) })
+        }
+        return list.randomElement()
     }
 
     // MARK: Rendering
@@ -446,6 +567,11 @@ final class PetController: NSObject {
                 if m > 2.3 { out.append(Layer(grid: Sprites.heart, x: spriteX + 18, y: 0 - (m - 2.3) * 4)) }
             }
             return out
+        case .climb:
+            let moving = pos.y < climbTop
+            let base = moving && Int(t * 6) % 2 == 0 ? Sprites.dinoWalk : (moving ? Sprites.dino : Sprites.dinoHappy)
+            let g = Sprites.dressed(base, stage: Companion.stage.level).rotatedCCW()
+            out.append(Layer(grid: g, x: spriteX, y: spriteY, flip: !climbRight))
         default:
             out.append(Layer(grid: Sprites.dressed(dinoFrame(), stage: Companion.stage.level),
                              x: spriteX, y: spriteY + bob(), flip: !facingRight))
@@ -510,5 +636,59 @@ enum Sound {
     static func play(_ name: String) {
         guard Store.shared.state.sound else { return }
         NSSound(named: NSSound.Name(name))?.play()
+    }
+}
+
+/// A surface the dinosaur can stand on: a screen floor (win -1) or the uncovered top edge of a window.
+struct Platform {
+    var win: Int
+    var minX: CGFloat, maxX: CGFloat, y: CGFloat
+    var winX: CGFloat            // the window's left edge, to ride along when it moves
+    func contains(_ x: CGFloat) -> Bool { x >= minX && x <= maxX }
+}
+
+enum Platforms {
+    static let trace = ProcessInfo.processInfo.environment["DINOPET_TRACE"] != nil
+    /// Reads window bounds (no Screen Recording permission needed for bounds).
+    static func scan(dinoHeight: CGFloat) -> [Platform] {
+        var out: [Platform] = NSScreen.screens.map {
+            Platform(win: -1, minX: $0.visibleFrame.minX, maxX: $0.visibleFrame.maxX, y: $0.visibleFrame.minY, winX: $0.visibleFrame.minX)
+        }
+        guard Store.shared.state.roam,
+              let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]]
+        else { return out }
+        let primaryTop = NSScreen.screens.first?.frame.maxY ?? 0
+        let me = getpid()
+        var fronts: [NSRect] = []       // windows in front of the one being examined
+        for w in info {
+            guard let layer = w[kCGWindowLayer as String] as? Int, layer == 0,
+                  let pid = w[kCGWindowOwnerPID as String] as? Int32, pid != me,
+                  let num = w[kCGWindowNumber as String] as? Int,
+                  let bd = w[kCGWindowBounds as String] as? NSDictionary,
+                  let r = CGRect(dictionaryRepresentation: bd as CFDictionary) else { continue }
+            if (w[kCGWindowAlpha as String] as? Double ?? 1) < 0.1 { continue }
+            let rect = NSRect(x: r.minX, y: primaryTop - r.maxY, width: r.width, height: r.height)
+            defer { fronts.append(rect) }
+            guard rect.width >= 160, rect.height >= 100 else { continue }
+            let top = rect.maxY
+            guard let sc = NSScreen.screens.first(where: { $0.frame.contains(NSPoint(x: rect.midX, y: top - 1)) }) else { continue }
+            let vf = sc.visibleFrame
+            guard top + dinoHeight <= vf.maxY, top > vf.minY + 80 else { continue }
+            // cut away parts of the top edge hidden by windows in front
+            var segs: [(CGFloat, CGFloat)] = [(max(rect.minX, vf.minX) + 6, min(rect.maxX, vf.maxX) - 6)]
+            for f in fronts where f.minY <= top + dinoHeight * 0.5 && f.maxY >= top - 2 {
+                segs = segs.flatMap { seg -> [(CGFloat, CGFloat)] in
+                    if f.maxX <= seg.0 || f.minX >= seg.1 { return [seg] }
+                    var parts: [(CGFloat, CGFloat)] = []
+                    if f.minX > seg.0 { parts.append((seg.0, f.minX)) }
+                    if f.maxX < seg.1 { parts.append((f.maxX, seg.1)) }
+                    return parts
+                }
+            }
+            for sg in segs where sg.1 - sg.0 >= 70 {
+                out.append(Platform(win: num, minX: sg.0, maxX: sg.1, y: top, winX: rect.minX))
+            }
+        }
+        return out
     }
 }
