@@ -160,6 +160,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         v.cacheDisplay(in: v.bounds, to: rep)
                         writePNG(rep, "\(arg)-\(suffix).png")
                     }
+                case "drag":   // drag the pet by "dx,dy" through the same path as a mouse drag
+                    let d = arg.split(separator: ",").compactMap { Double($0) }
+                    let o = self.pet.window.frame.origin
+                    self.pet.beginDrag()
+                    for k in 1...10 {
+                        let t = Double(k) / 10
+                        self.pet.dragTo(NSPoint(x: o.x + d[0] * t, y: o.y + d[1] * t))
+                    }
+                    let held = self.pet.window.frame.origin
+                    print("POS held pet=\(Int(held.x)),\(Int(held.y)) want=\(Int(o.x + d[0])),\(Int(o.y + d[1]))"); fflush(stdout)
+                    self.pet.endDrag()
+                case "movechat":   // move the chat panel by "dx,dy" as dragging its background would
+                    let d = arg.split(separator: ",").compactMap { Double($0) }
+                    let o = self.chat.panel.frame.origin
+                    self.chat.panel.setFrameOrigin(NSPoint(x: o.x + d[0], y: o.y + d[1]))
+                case "pos":    // print window positions for tests
+                    let p = self.pet.window.frame, c = self.chat.panel.frame, b = self.pet.bubble.frame
+                    print("POS \(arg) pet=\(Int(p.minX)),\(Int(p.minY)) chat=\(Int(c.minX)),\(Int(c.minY)) chatVisible=\(self.chat.panel.isVisible) bubble=\(Int(b.minX)),\(Int(b.minY)) bubbleVisible=\(self.pet.bubble.isVisible)")
+                    fflush(stdout)
                 case "quit": NSApp.terminate(nil)
                 default: break
                 }
