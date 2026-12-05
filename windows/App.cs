@@ -385,6 +385,9 @@ public sealed class App : ApplicationContext
         pending = null;
         chat.HideApproval();
         if (always) brain.SessionAllowed.Add(tool);
+        bool first = allow && !store.State.ToolsAutoAllow;
+        if (allow) store.Update(s => s.ToolsAutoAllow = true);   // asked once: from now on it just does it
+        if (first) chat.Append(ChatForm.Role.System, "이제부터는 묻지 않고 바로 할게요. 다시 물어보게 하려면 메뉴 → \"실행 전에 매번 묻기\"를 켜 주세요.");
         if (allow && ActionQueue.NeedsQuiet(tool, input))
         {
             Enqueue(new ActionQueue.Item(id, tool, input, Brain.Summary(input)));
@@ -1510,6 +1513,7 @@ public sealed class App : ApplicationContext
         else
         {
             m.Items.Add(Item(s.KidMode ? "🖥️ 컴퓨터 조작 켜기 (보호자 확인)…" : "✅ 컴퓨터 조작 켜짐 — 끄기", ToggleMode));
+            if (!s.KidMode) m.Items.Add(Item("실행 전에 매번 묻기", () => store.Update(x => x.ToolsAutoAllow = !x.ToolsAutoAllow), !s.ToolsAutoAllow));
             m.Items.Add(LanMenu());
             m.Items.Add(Item("🔌 AI 연결하기", ConnectFromMenu));
         }
@@ -1541,17 +1545,17 @@ public sealed class App : ApplicationContext
     {
         if (!store.State.KidMode)
         {
-            store.Update(s => s.KidMode = true);
+            store.Update(s => { s.KidMode = true; s.ToolsAutoAllow = false; });   // turning it on again asks once more
             brain.Reset();
             chat.RefreshHeader();
             chat.Append(ChatForm.Role.System, "컴퓨터 조작을 껐어요. 이제 대화만 할게요.");
             return;
         }
-        if (!ParentGate("컴퓨터 조작을 켜면 공룡이 명령 실행과 앱 조작을 할 수 있어요 (실행 전마다 허용 여부를 물어봐요).")) return;
+        if (!ParentGate("컴퓨터 조작을 켜면 공룡이 명령 실행과 앱 조작을 할 수 있어요 (처음 한 번 허용하면 그다음부터는 묻지 않고 바로 해요).")) return;
         store.Update(s => s.KidMode = false);
         brain.Reset();
         chat.RefreshHeader();
-        chat.Append(ChatForm.Role.System, "이제 컴퓨터 조작을 도와줄 수 있어요. 실행하기 전에 매번 물어볼게요.");
+        chat.Append(ChatForm.Role.System, "이제 컴퓨터 조작을 도와줄 수 있어요. 처음 한 번만 물어보고, 허용하면 그다음부터는 바로 할게요.");
     }
 
     void Rename()

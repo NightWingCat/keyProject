@@ -325,9 +325,10 @@ final class Brain {
                   req["subtype"] as? String == "can_use_tool" else { return }
             let tool = req["tool_name"] as? String ?? "?"
             let input = req["input"] as? [String: Any] ?? [:]
-            if sessionAllowed.contains(tool) && ActionQueue.needsQuiet(tool: tool, input: input) {
+            let allowed = sessionAllowed.contains(tool) || Store.shared.state.toolsAutoAllow   // asked once already
+            if allowed && ActionQueue.needsQuiet(tool: tool, input: input) {
                 onEvent?(.queued(requestId: rid, tool: tool, input: input, summary: Brain.summary(tool: tool, input: input)))
-            } else if sessionAllowed.contains(tool) {
+            } else if allowed {
                 respond(requestId: rid, allow: true, input: input)
             } else {
                 onEvent?(.permission(requestId: rid, tool: tool, input: input, summary: Brain.summary(tool: tool, input: input)))

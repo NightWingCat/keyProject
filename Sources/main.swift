@@ -232,6 +232,7 @@ if cli.contains("--selftest") {
         let fresh = try? JSONDecoder.iso.decode(PetState.self, from: Data("{}".utf8))
         check("store: a new pet has not been asked its friend's name yet", fresh?.nameAsked == false)
         check("store: dinos stay put unless told to move (default, also for older state files)", fresh?.stayPut == true && old?.stayPut == true && fresh?.lanFriendSpots.isEmpty == true)
+        check("tools: computer control asks the first time (not pre-allowed)", fresh?.toolsAutoAllow == false)
         try? fm.removeItem(at: d)
     }
     ChatLog.clear()
@@ -791,6 +792,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let p = pendingPermission else { return }
         pendingPermission = nil
         if always { brain.sessionAllowed.insert(p.tool) }
+        let first = allow && !store.state.toolsAutoAllow
+        if allow { store.state.toolsAutoAllow = true }          // asked once: from now on it just does it
+        if first { chat.append(role: .system, "이제부터는 묻지 않고 바로 할게요. 다시 물어보게 하려면 메뉴 → \"실행 전에 매번 묻기\"를 켜 주세요.") }
         if allow && ActionQueue.needsQuiet(tool: p.tool, input: p.input) {
             enqueue(.init(id: p.id, tool: p.tool, input: p.input, summary: Brain.summary(tool: p.tool, input: p.input)))
             chat.append(role: .system, "✅ 허용함: \(ChatPanel.friendly(p.tool)) (키보드·마우스를 안 쓸 때 할게)")
@@ -1949,6 +1953,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } else {
             let mode = item(s.kidMode ? "🖥️ 컴퓨터 조작 켜기 (보호자 확인)…" : "✅ 컴퓨터 조작 켜짐 — 끄기", #selector(menuMode))
             m.addItem(mode)
+            if !s.kidMode {
+                let ask = item("실행 전에 매번 묻기", #selector(menuToolsAsk)); ask.state = s.toolsAutoAllow ? .off : .on
+                m.addItem(ask)
+            }
             m.addItem(lanMenu())
             m.addItem(item("🔌 AI 연결하기", #selector(menuConnectAI)))
         }
@@ -1993,17 +2001,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// Kid mode = chat only. Parent mode (behind a simple parent gate) lets the dinosaur run commands, with approval cards.
+    @objc func menuToolsAsk() { store.state.toolsAutoAllow.toggle() }
+
     @objc func menuMode() {
         if !store.state.kidMode {
             store.state.kidMode = true
+            store.state.toolsAutoAllow = false             // turning it on again asks once more
             brain.reset()
             chat.append(role: .system, "컴퓨터 조작을 껐어요. 이제 대화만 할게요.")
             return
         }
-        guard parentGate("컴퓨터 조작을 켜면 공룡이 터미널 명령과 앱 조작을 할 수 있어요 (실행 전마다 허용 여부를 물어봐요).") else { return }
+        guard parentGate("컴퓨터 조작을 켜면 공룡이 터미널 명령과 앱 조작을 할 수 있어요 (처음 한 번 허용하면 그다음부터는 묻지 않고 바로 해요).") else { return }
         store.state.kidMode = false
         brain.reset()
-        chat.append(role: .system, "이제 컴퓨터 조작을 도와줄 수 있어요. 실행하기 전에 매번 물어볼게요.")
+        chat.append(role: .system, "이제 컴퓨터 조작을 도와줄 수 있어요. 처음 한 번만 물어보고, 허용하면 그다음부터는 바로 할게요.")
     }
 
     @objc func menuRename() {

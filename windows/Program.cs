@@ -44,6 +44,15 @@ static class SelfTest
         int fails = 0;
         var lines = new List<string>();
         void Check(string name, bool ok) { lines.Add((ok ? "PASS " : "FAIL ") + name); if (!ok) fails++; }
+        {
+            // the very first Store.Shared read must see the saved pet (1.3.0 bug: read before its JSON options existed)
+            string sd = Environment.GetEnvironmentVariable("DINOPET_STATE_DIR")!;
+            Directory.CreateDirectory(sd);
+            bool fresh = !File.Exists(Path.Combine(sd, "state.json"));
+            if (fresh) File.WriteAllText(Path.Combine(sd, "state.json"), "{\"hatched\":true,\"bornAt\":\"2026-01-01T00:00:00Z\",\"friendName\":\"민수\",\"lanEnabled\":true}");
+            var st = Store.Shared.State;
+            if (fresh) Check("store: a saved pet survives a restart (first read at startup)", st.Hatched && st.FriendName == "민수" && st.LanEnabled && st.BornAt != null);
+        }
         foreach (var (input, want) in new[] { ("나는 민수야", "민수"), ("내 이름은 서연이에요", "서연"), ("지우", "지우"),
                                               ("저는 하준입니다", "하준"), ("  다은!! ", "다은"), ("난 유나야", "유나") })
         {
@@ -242,6 +251,7 @@ static class SelfTest
                 File.WriteAllText(f, "{}");
                 Check("store: a new pet has not been asked its friend's name yet", !Store.Load(d, f).NameAsked);
                 Check("store: dinos stay put unless told to move (default, also for older state files)", Store.Load(d, f).StayPut && old.StayPut && Store.Load(d, f).LanFriendSpots.Count == 0);
+                Check("tools: computer control asks the first time (not pre-allowed)", !Store.Load(d, f).ToolsAutoAllow);
                 try { Directory.Delete(d, true); } catch { }
             }
             ChatLog.Clear();

@@ -44,6 +44,7 @@ public sealed class PetState
     // external AI adapter (Claude stays the default)
     public string AdapterHash { get; set; }              // SHA-256 of the adapter.json the user approved
     public string AdapterName { get; set; }
+    public bool ToolsAutoAllow { get; set; }  // computer control: asked once, allowed → no more approval cards
     public bool NameAsked { get; set; }
     public bool StayPut { get; set; } = true;  // dinos stay where they are unless told to move (come here, feed, play…)
     public Dictionary<string, double[]> LanFriendSpots { get; set; } = new();   // where I put each friend dino (x, y)        // asked for the friend's name once; skipping it doesn't bring the question back
@@ -64,14 +65,18 @@ public sealed class CustomLook
 /// Saves the pet to %APPDATA%\DinoPet\state.json (same keys as the macOS state file).
 public sealed class Store
 {
-    public static readonly Store Shared = new();
-
+    // Must come before Shared: static fields are set up in text order, and Shared's constructor reads the file
+    // with these options. (Before 1.3.1 it came after, so the file was read with no options: every camelCase key
+    // was missed, a fresh pet came back on each start and was then saved over the real one.)
     static readonly JsonSerializerOptions Opts = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true,
         WriteIndented = true,
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
     };
+
+    public static readonly Store Shared = new();
 
     public readonly string Dir;
     readonly string file;
@@ -93,7 +98,15 @@ public sealed class Store
         string bak = Path.Combine(dir, "state.bak.json");
         static PetState Read(string f)
         {
-            try { return File.Exists(f) ? JsonSerializer.Deserialize<PetState>(File.ReadAllText(f), Opts) : null; }
+            try
+            {
+                if (!File.Exists(f)) return null;
+                string text = File.ReadAllText(f);
+                var s = JsonSerializer.Deserialize<PetState>(text, Opts ?? throw new InvalidOperationException("options not ready"));
+                // a file that clearly holds a pet but comes back empty is a misread, not a new pet
+                if (s != null && !s.Hatched && s.BornAt == null && text.Contains("\"bornAt\"")) return null;
+                return s;
+            }
             catch { return null; }
         }
         static PetState Fix(PetState s)

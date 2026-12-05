@@ -425,8 +425,9 @@ public sealed class Brain
                 string rid = (string)o["request_id"];
                 string tool = (string)req["tool_name"] ?? "?";
                 var input = req["input"] ?? new JsonObject();
-                if (SessionAllowed.Contains(tool) && ActionQueue.NeedsQuiet(tool, input)) Emit(new Queued(rid, tool, input, Summary(input)));
-                else if (SessionAllowed.Contains(tool)) Respond(rid, true, input);
+                bool allowed = SessionAllowed.Contains(tool) || Store.Shared.State.ToolsAutoAllow;   // asked once already
+                if (allowed && ActionQueue.NeedsQuiet(tool, input)) Emit(new Queued(rid, tool, input, Summary(input)));
+                else if (allowed) Respond(rid, true, input);
                 else Emit(new Permission(rid, tool, input, Summary(input)));
                 break;
 

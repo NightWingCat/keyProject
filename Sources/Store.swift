@@ -40,6 +40,7 @@ struct PetState: Codable {
     // external AI adapter (Claude stays the default)
     var adapterHash: String?      // SHA-256 of the adapter.json the user approved
     var adapterName: String?
+    var toolsAutoAllow = false    // computer control: asked once, allowed → no more approval cards
     var nameAsked = false
     var stayPut = true            // dinos stay where they are unless told to move (come here, feed, play…)
     var lanFriendSpots: [String: [Double]] = [:]   // where I put each friend dino (x, y)         // asked for the friend's name once; skipping it doesn't bring the question back
@@ -89,6 +90,7 @@ struct PetState: Codable {
         adapterName = try c.decodeIfPresent(String.self, forKey: .adapterName)
         nameAsked = try c.decodeIfPresent(Bool.self, forKey: .nameAsked) ?? (friendName != nil)
         stayPut = try c.decodeIfPresent(Bool.self, forKey: .stayPut) ?? true
+        toolsAutoAllow = try c.decodeIfPresent(Bool.self, forKey: .toolsAutoAllow) ?? false
         lanFriendSpots = (try? c.decodeIfPresent([String: [Double]].self, forKey: .lanFriendSpots)) ?? [:]
         if bornAt != nil { hatched = true }            // hatched once = hatched for good
         activity = try c.decodeIfPresent(String.self, forKey: .activity) ?? d.activity
