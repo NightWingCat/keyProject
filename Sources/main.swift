@@ -64,6 +64,24 @@ if cli.contains("--selftest") {
     check("plain command runs right away", !ActionQueue.needsQuiet(tool: "Bash", input: ["command": "ls ~/Desktop"]))
     check("windows sendkeys needs quiet", ActionQueue.needsQuiet(tool: "Bash", input: ["command": "powershell -c \"$w.SendKeys('a')\""]))
 
+    // look requests: notes, references, friendly failures
+    let grid = Array(repeating: String(repeating: ".", count: 24), count: 24)
+    var body = grid; for r in 6...21 { body[r] = String(repeating: ".", count: 4) + String(repeating: "g", count: 16) + String(repeating: ".", count: 4) }
+    func json(_ o: [String: Any]) -> String { String(data: try! JSONSerialization.data(withJSONObject: o), encoding: .utf8)! }
+    if case .look(let l, let note) = Designer.outcome(reply: json(["name": "주황용", "note": "비슷한 느낌의 새 친구로 그려 봤어!", "base": body]), error: nil, referenceAllowed: false) {
+        check("design: note kept with look", note.contains("새 친구") && l.name == "주황용")
+    } else { check("design: note kept with look", false) }
+    if case .needReference(let q) = Designer.outcome(reply: #"{"needReference":"치즈 고양이"}"#, error: nil, referenceAllowed: true) { check("design: reference request", q == "치즈 고양이") }
+    else { check("design: reference request", false) }
+    if case .failed = Designer.outcome(reply: #"{"needReference":"펭귄"}"#, error: nil, referenceAllowed: false) { check("design: no reference when not allowed (kid mode)", true) }
+    else { check("design: no reference when not allowed (kid mode)", false) }
+    if case .failed(let f, let d, let auth) = Designer.outcome(reply: nil, error: "Invalid API key · Please run /login", referenceAllowed: false) {
+        check("design: auth failure → connect", auth && !f.contains("API") && d.contains("login"))
+    } else { check("design: auth failure → connect", false) }
+    if case .failed(let f, _, _) = Designer.outcome(reply: "음… 못 그리겠어", error: nil, referenceAllowed: false) { check("design: bad reply → friendly retry", f.contains("다시")) }
+    else { check("design: bad reply → friendly retry", false) }
+    check("design: prompt has original-character rule", Designer.prompt.contains("복제본") && Designer.prompt.contains("needReference"))
+
     // updates
     check("update: version compare", Updater.compare("v1.2.10", "1.2.9") > 0 && Updater.compare("1.1", "1.1.0") == 0 && Updater.compare("v1.0.0", "1.1.0") < 0 && Updater.compare("2.0.0-beta", "1.9.9") > 0)
     let relJSON = #"{"tag_name":"v1.2.0","draft":false,"prerelease":false,"body":"새 기능","assets":[{"name":"DinoPet-mac.zip","browser_download_url":"https://example.com/a.zip"},{"name":"SHA256SUMS","browser_download_url":"https://example.com/s"}]}"#
@@ -149,12 +167,23 @@ if cli.contains("--tune-test") {
     RunLoop.main.run()
 }
 
+// Headless check of the web reference lookup used by the designer.
+if let i = cli.firstIndex(of: "--lookup-test"), i + 1 < cli.count {
+    Designer.lookUp(cli[i + 1]) { r in print("REFERENCE", r ?? "(none)"); exit(r == nil ? 1 : 0) }
+    RunLoop.main.run()
+}
+
 // Headless check of the AI designer: prints the drawn base frame.
 if let i = cli.firstIndex(of: "--design-test"), i + 1 < cli.count {
     let image = i + 2 < cli.count ? Designer.pngData(fromFile: cli[i + 2]) : nil
-    Designer.generate(description: cli[i + 1], image: image) { look, err in
-        if let look { print("NAME", look.name); look.base.forEach { print($0) }; exit(0) }
-        print("FAIL", err ?? ""); exit(1)
+    Designer.generate(description: cli[i + 1], image: image, referenceAllowed: cli.contains("--web")) { out in
+        switch out {
+        case .look(let look, let note): print("NAME", look.name, "NOTE", note); look.base.forEach { print($0) }; exit(0)
+        case .needReference(let q):
+            print("NEED REFERENCE", q)
+            Designer.lookUp(q) { r in print("REFERENCE", r ?? "(none)"); exit(0) }
+        case .failed(let f, let d, _): print("FAIL", f, "|", d); exit(1)
+        }
     }
     RunLoop.main.run()
 }
@@ -172,6 +201,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var updateTimer: Timer?
     private var updating = false
     private var offeredVersion: String?
+    private enum DesignCard { case ask, reference(String), preview, failed }
+    private var designCard: DesignCard?
     private var turnSteps: [String] = []
     private var actionTimer: Timer?
     private var announcedWait = false
@@ -223,13 +254,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         chat.onClose = { [weak self] in
             self?.pet.leash = nil
-            if Personality.state.turnsSinceTune >= 2 { self?.runTune() }
+            if Personality.state.turnsSinceTune >= 4 { self?.runTune() }
         }
         chat.onApproval = { [weak self] allow, always in self?.answerPermission(allow: allow, always: always) }
         chat.onChip = { [weak self] i in self?.chip(i) }
         chat.onChoice = { [weak self] i in
             guard let self else { return }
-            if self.connectCard { self.connectCard = false; self.connectChoice(i) } else { self.designChoice(i) }
+            if self.connectCard { self.connectCard = false; self.connectChoice(i) }
+            else if let card = self.designCard { self.designCard = nil; self.designChoice(card, i) }
         }
         chat.onDropImage = { [weak self] data in self?.startDesign(description: nil, image: data) }
         Look.refresh()
@@ -453,7 +485,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         recentLines.append("친구: \(text.prefix(200))")
         if recentLines.count > 40 { recentLines.removeFirst(recentLines.count - 40) }
         Personality.state.turnsSinceTune += 1
-        if Personality.state.turnsSinceTune >= 6 { runTune() }
+        if Personality.state.turnsSinceTune >= 10 { runTune() }   // rare: it uses the user's AI
         if Designer.isRequest(text) { startDesign(description: text, image: nil); return }
         grew(Companion.addBond(.chat))
         pet.emote = .think
@@ -783,6 +815,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Lets the AI look at the recent conversation and nudge the traits (validated in Personality.apply).
     private func runTune() {
+        guard store.state.learnPersonality else { return }
         guard !tuning, recentLines.count >= 2 else { return }
         tuning = true
         let lines = recentLines
@@ -887,53 +920,98 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var designing = false
     private var lastDesign: (String?, Data?)?
 
-    func startDesign(description: String?, image: Data?) {
+    /// Look requests: AI check → usage notice (unless turned off) → draw → preview [적용] [취소] [다시 그려 줘].
+    func startDesign(description: String?, image: Data?, confirmed: Bool = false) {
         guard store.state.hatched else { pet.say("먼저 알에서 나와야 해요!"); return }
         guard !designing else { chat.append(role: .system, "지금 그리는 중이야. 조금만 기다려 줘!"); return }
-        if aiStatus != .ok { ensureAI(offer: true) { [weak self] in self?.startDesign(description: description, image: image) }; return }
-        designing = true
+        if aiStatus != .ok { ensureAI(offer: true) { [weak self] in self?.startDesign(description: description, image: image, confirmed: confirmed) }; return }
         lastDesign = (description, image)
         if !chat.isOpen { openChat() }
+        if !confirmed && store.state.designAsk {
+            designCard = .ask
+            chat.showCard("🎨 새로 그리는 거라 AI 사용량(토큰)이 조금 들어! 그려 볼까?", "그려 줘", "취소", "그려 줘 · 다음부터 묻지 않기")
+            return
+        }
+        draw(reference: nil, referenceAllowed: !store.state.kidMode)
+    }
+
+    private func draw(reference: String?, referenceAllowed: Bool) {
+        guard let (description, image) = lastDesign else { return }
+        designing = true
         chat.hideApproval()
-        chat.append(role: .system, "🎨 새 모습을 그리는 중… (30초쯤 걸려요)")
+        chat.setStatus(reference == nil ? "새 모습 그리는 중" : "찾은 걸 보고 그리는 중")
         pet.emote = .think
-        Designer.generate(description: description, image: image) { [weak self] look, error in
+        Designer.generate(description: description, image: image, referenceAllowed: referenceAllowed, reference: reference) { [weak self] out in
             guard let self else { return }
             self.designing = false
             self.pet.emote = .none
-            guard let look else {
-                self.dinoSays("지금은 그림을 못 그렸어, 다시 해 볼까?")
-                if let error, !error.isEmpty { self.chat.append(role: .error, error) }
-                self.chat.showChoice("다시 그려 볼까?")
+            self.chat.setStatus(nil)
+            switch out {
+            case .look(let look, let note):
+                Look.preview = look              // the pet shows it right away as a preview
+                self.pet.view.needsDisplay = true
+                self.dinoSays(note.isEmpty ? "짜잔! '\(look.name)' 모습이야. 어때?" : "\(note) 이름은 '\(look.name)'야. 어때?")
+                self.designCard = .preview
+                self.chat.showChoice("이 모습으로 바꿀까?")
+            case .needReference(let q):
+                self.designCard = .reference(q)
+                self.chat.showCard("🔎 '\(q)' 생김새를 웹에서 찾아보고 그려도 될까? (AI 사용량이 조금 더 들어)",
+                                   "찾아보고 그려 줘", "취소", "그냥 그려 줘", details: "연결된 AI의 웹 검색 도구(WebSearch/WebFetch)로 생김새만 찾아요.")
+            case .failed(let friendly, let detail, let auth):
                 Look.preview = nil
-                return
+                if auth {
+                    self.aiStatus = .loggedOut
+                    self.pendingAI = { [weak self] in self?.draw(reference: reference, referenceAllowed: referenceAllowed) }
+                    self.offerConnect(.loggedOut)
+                    return
+                }
+                self.dinoSays(friendly)
+                self.designCard = .failed
+                self.chat.showCard(friendly, "다시 그려 줘", "그만할래", nil, details: detail.isEmpty ? nil : detail)
             }
-            Look.preview = look              // the pet shows it right away as a preview
-            self.pet.view.needsDisplay = true
-            self.dinoSays("짜잔! '\(look.name)' 모습이야. 어때?")
-            self.chat.showChoice("이 모습으로 바꿀까?")
         }
     }
 
-    private func designChoice(_ i: Int) {
-        switch i {
-        case 0:   // apply
-            guard let look = Look.preview else { if let d = lastDesign { startDesign(description: d.0, image: d.1) }; return }
+    private func designChoice(_ card: DesignCard, _ i: Int) {
+        switch (card, i) {
+        case (.ask, 0): draw(reference: nil, referenceAllowed: !store.state.kidMode)
+        case (.ask, 2):
+            store.state.designAsk = false
+            chat.append(role: .system, "다음부터는 묻지 않고 바로 그릴게. (메뉴 → 🎨 외형에서 다시 켤 수 있어)")
+            draw(reference: nil, referenceAllowed: !store.state.kidMode)
+        case (.reference(let q), 0):
+            designing = true
+            chat.setStatus("'\(q)' 찾아보는 중")
+            pet.emote = .think
+            Designer.lookUp(q) { [weak self] ref in
+                guard let self else { return }
+                self.designing = false
+                self.chat.setStatus(nil)
+                if ref == nil { self.chat.append(role: .system, "찾은 게 없어서 내가 아는 대로 그릴게.") }
+                self.draw(reference: ref, referenceAllowed: false)
+            }
+        case (.reference, 2): draw(reference: nil, referenceAllowed: false)
+        case (.preview, 0):
+            guard let look = Look.preview else { return }
             store.state.customLook = look
             Look.preview = nil
             statusItem.button?.image = statusBarImage()
             statusItem.button?.image?.size = NSSize(width: 20, height: 20)
             pet.celebrate()
             dinoSays("이제 이 모습으로 지낼게! 🎨")
-        case 2:   // again
+        case (.preview, 2), (.failed, 0):
             Look.preview = nil
-            if let d = lastDesign { startDesign(description: d.0, image: d.1) }
-        default:  // cancel
+            chat.append(role: .system, "다시 그리면 AI 사용량이 또 조금 들어.")
+            draw(reference: nil, referenceAllowed: !store.state.kidMode)
+        default:
             Look.preview = nil
             chat.append(role: .system, "원래 모습 그대로 있을게.")
         }
         pet.view.needsDisplay = true
     }
+
+    @objc func menuDesignAsk() { store.state.designAsk.toggle() }
+    @objc func menuLearn() { store.state.learnPersonality.toggle() }
 
     @objc func menuDesign() {
         if store.state.hatched && aiStatus != .ok { ensureAI(offer: true) { [weak self] in self?.menuDesign() }; return }
@@ -1067,11 +1145,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         psub.addItem(.separator())
         psub.addItem(item("지금 내 성격은?", #selector(menuWhoAmI)))
         psub.addItem(item("배운 것 초기화", #selector(menuForgetLearned)))
+        let learn = item("대화로 성격 배우기 (AI 사용량 조금)", #selector(menuLearn)); learn.state = s.learnPersonality ? .on : .off
+        psub.addItem(learn)
         persona.submenu = psub
         m.addItem(persona)
         m.addItem(item("🎨 외형 바꾸기…", #selector(menuDesign)))
         if s.customLook != nil { m.addItem(item("🦖 공룡으로 되돌리기", #selector(menuDinoLook))) }
         let decor = item("성장 장식 보이기 (목도리·날개·왕관)", #selector(menuDecor)); decor.state = s.showDecor ? .on : .off
+        let dask = item("그리기 전에 사용량 안내", #selector(menuDesignAsk)); dask.state = s.designAsk ? .on : .off
+        m.addItem(dask)
         m.addItem(decor)
         m.addItem(.separator())
         let mode = item(s.kidMode ? "🖥️ 컴퓨터 조작 켜기 (보호자 확인)…" : "✅ 컴퓨터 조작 켜짐 — 끄기", #selector(menuMode))

@@ -15,7 +15,7 @@ public static class Updater
     public const string WinAsset = "DinoPet-win-x64.exe";
 
     public sealed record Release(string Version, string Notes, Dictionary<string, string> Assets);
-    public enum Failure { None, Network, NotFound, NoAsset, BadChecksum, Swap }
+    public enum Failure { None, Network, NotFound, NoAsset, BadChecksum, Swap, NoWrite }
 
     public static string Current => Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "0.0.0";
 
@@ -109,8 +109,7 @@ public static class Updater
         catch (Exception ex) { return (null, Failure.Network, ex.Message); }
     }
 
-    /// Downloads, verifies SHA256, then starts a small script that swaps the exe after this process exits.
-    /// On success the caller should exit the app.
+    /// Downloads, verifies SHA256 and swaps the exe in place (see Swap). On success the caller should exit the app.
     public static async Task<(Failure, string)> Install(Release rel)
     {
         if (!rel.Assets.TryGetValue(WinAsset, out var exeUrl) || !rel.Assets.TryGetValue("SHA256SUMS", out var sumsUrl)) return (Failure.NoAsset, null);
@@ -122,37 +121,46 @@ public static class Updater
         }
         catch (Exception ex) { return (Failure.Network, ex.Message); }
         if (!Verify(exe, WinAsset, sums)) return (Failure.BadChecksum, null);
+        return Swap(exe, Environment.ProcessPath!);
+    }
+
+    /// Old file name next to the running exe ("DinoPet.exe" → "DinoPet.old.exe"; works if the user renamed it).
+    public static string OldPath(string target) =>
+        Path.Combine(Path.GetDirectoryName(target)!, Path.GetFileNameWithoutExtension(target) + ".old.exe");
+
+    public static bool CanWrite(string dir)
+    {
         try
         {
-            string target = Environment.ProcessPath!;
-            string dir = Path.GetDirectoryName(target)!;
-            string fresh = Path.Combine(dir, "DinoPet.new.exe"), old = Path.Combine(dir, "DinoPet.old.exe");
-            File.WriteAllBytes(fresh, exe);
-            int pid = Environment.ProcessId;
-            string script = $"""
-            @echo off
-            :wait
-            tasklist /FI "PID eq {pid}" 2>nul | find "{pid}" >nul && (timeout /t 1 /nobreak >nul & goto wait)
-            del /f /q "{old}" 2>nul
-            move /y "{target}" "{old}" >nul || goto fail
-            move /y "{fresh}" "{target}" >nul || (move /y "{old}" "{target}" >nul & goto fail)
-            start "" "{target}"
-            exit /b 0
-            :fail
-            del /f /q "{fresh}" 2>nul
-            start "" "{target}"
-            """;
-            string cmd = Path.Combine(Path.GetTempPath(), "DinoPet-update.cmd");
-            File.WriteAllText(cmd, script.Replace("\n", "\r\n"), new UTF8Encoding(false));
-            Process.Start(new ProcessStartInfo
-            {
-                FileName = Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe",
-                Arguments = "/c \"" + cmd + "\"",
-                UseShellExecute = false, CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden,
-            });
+            string probe = Path.Combine(dir, ".dinopet-write-test");
+            File.WriteAllText(probe, "x");
+            File.Delete(probe);
+            return true;
+        }
+        catch { return false; }
+    }
+
+    /// Windows lets a running exe be renamed (not overwritten): rename it to *.old.exe, write the new one in its place,
+    /// start it (it waits for this process to quit) and let the caller exit. Any failure puts the old file back.
+    public static (Failure, string) Swap(byte[] exe, string target, bool start = true)
+    {
+        string dir = Path.GetDirectoryName(target)!, old = OldPath(target);
+        if (!CanWrite(dir)) return (Failure.NoWrite, dir);
+        try { File.Delete(old); } catch { }
+        try { File.Move(target, old); } catch (Exception ex) { return (Failure.Swap, ex.Message); }
+        try
+        {
+            File.WriteAllBytes(target, exe);
+            if (start)
+                Process.Start(new ProcessStartInfo { FileName = target, Arguments = "--after-update", UseShellExecute = false, WorkingDirectory = dir });
             return (Failure.None, null);
         }
-        catch (Exception ex) { return (Failure.Swap, ex.Message); }
+        catch (Exception ex)
+        {
+            try { File.Delete(target); } catch { }
+            try { File.Move(old, target); } catch { }
+            return (Failure.Swap, ex.Message);
+        }
     }
 
     /// Leftovers from an earlier update.
@@ -162,8 +170,8 @@ public static class Updater
         {
             var dir = Path.GetDirectoryName(Environment.ProcessPath ?? "");
             if (string.IsNullOrEmpty(dir)) return;
-            foreach (var f in new[] { "DinoPet.old.exe", "DinoPet.new.exe" })
-                try { File.Delete(Path.Combine(dir, f)); } catch { }
+            foreach (var f in new[] { OldPath(Environment.ProcessPath!), Path.Combine(dir, "DinoPet.new.exe") })
+                try { File.Delete(f); } catch { }
         }
         catch { }
     }
@@ -173,6 +181,7 @@ public static class Updater
         Failure.NotFound => ("아직 올라온 업데이트가 없어요.", $"GitHub 저장소 {Repo}의 Release를 찾지 못했어요 (404)."),
         Failure.NoAsset => ("이번 버전에는 Windows용 파일이 없어요.", $"Release에 {WinAsset}와 SHA256SUMS가 있어야 해요."),
         Failure.BadChecksum => ("받은 파일이 이상해서 설치하지 않았어. 안전이 먼저야!", "SHA256이 SHA256SUMS와 달라요."),
+        Failure.NoWrite => ("이 폴더에는 내가 직접 새 버전을 넣을 수 없어. 나를 바탕화면이나 내 문서 폴더로 옮겨 두면 다음부터 알아서 업데이트할게!", $"쓰기 권한이 없는 폴더예요: {detail}"),
         Failure.Swap => ("바꿔 끼우다가 문제가 생겼어. 지금 버전은 그대로야.", detail ?? ""),
         _ => ("인터넷 연결을 확인해 줘. 나중에 다시 해 볼게!", detail ?? ""),
     };

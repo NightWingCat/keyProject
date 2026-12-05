@@ -11,8 +11,11 @@ rm -rf "$OUT"; mkdir -p "$OUT"
 ./build.sh
 ditto -c -k --keepParent build/DinoPet.app "$OUT/DinoPet-mac.zip"
 
-(cd windows && dotnet publish -c Release -r win-x64 --self-contained false -p:PublishSingleFile=true -o dist >/dev/null && rm -f dist/DinoPet.pdb)
-cp windows/dist/DinoPet.exe "$OUT/DinoPet-win-x64.exe"
+# Windows: one exe with the .NET runtime inside (runs on PCs without .NET; ~70 MB).
+# (windows/dist/DinoPet.exe in git stays the small framework-dependent build for testing.)
+(cd windows && dotnet publish -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true \
+   -p:IncludeNativeLibrariesForSelfExtract=true -p:EnableCompressionInSingleFile=true -o ../build/obj/win-full >/dev/null)
+cp build/obj/win-full/DinoPet.exe "$OUT/DinoPet-win-x64.exe"
 
 (cd "$OUT" && shasum -a 256 DinoPet-mac.zip DinoPet-win-x64.exe > SHA256SUMS)
 echo "✅ v$V 릴리스 파일:"; ls -l "$OUT"; cat "$OUT/SHA256SUMS"

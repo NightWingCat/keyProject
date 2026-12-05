@@ -51,7 +51,8 @@ public static class Designer
     public const string Prompt = """
     너는 데스크톱 펫용 24×24 도트(픽셀) 캐릭터 디자이너야. 사용자가 글이나 그림으로 원하는 모습을 주면, 그 느낌을 살린 귀여운 오리지널 캐릭터를 그려.
     반드시 JSON 하나만 출력해. 설명이나 코드 블록 표시 없이 이 형식 그대로:
-    {"name":"짧은 한국어 이름","base":[24줄],"blink":[24줄],"walk":[24줄],"talk":[24줄]}
+    {"name":"짧은 한국어 이름","note":"","base":[24줄],"blink":[24줄],"walk":[24줄],"talk":[24줄]}
+    (note는 보통 빈 문자열. 아래 '이름 있는 캐릭터'일 때만 친구에게 하는 한마디를 넣어.)
 
     규칙
     - 각 프레임은 문자열 24개, 각 문자열은 정확히 24글자. 한 글자 = 한 픽셀.
@@ -68,7 +69,20 @@ public static class Designer
     - blink: base와 같고 눈만 감은 모습(눈 자리를 몸 색이나 가로줄로).
     - walk: base와 같고 다리·아랫부분만 걷는 자세로 살짝 다르게.
     - talk: base와 같고 입을 벌린 모습.
-    - 무섭거나 폭력적인 모습은 그리지 마. 실존 캐릭터나 브랜드를 그대로 베끼지 말고 비슷한 느낌의 오리지널로 만들어.
+    - 무섭거나 폭력적인 모습은 그리지 마.
+
+    이름 있는 기존 캐릭터 (애니·게임·만화·영화·브랜드 마스코트 등)
+    - 원작을 그대로 그리거나, 색이나 부분만 조금 바꾼 사실상 복제본도 만들지 마.
+    - 넓은 특징(동물 종류, 대표 색, 크기, 분위기)만 살려서 확실히 새로운 오리지널 캐릭터를 그려.
+      원작 고유의 무늬·장신구·실루엣·로고·이름·대사는 넣지 마.
+    - name은 원작 이름이 아닌 새 이름으로 짓고, note에 친구 말투로 한마디를 써.
+      예: "그 캐릭터를 그대로 그리진 못하지만, 비슷한 느낌의 나만의 새 친구로 그려 봤어!"
+    - 사용자가 첨부한 그림이 직접 그린 그림이면 그 모습대로 픽셀로 옮겨도 돼. 유명 캐릭터 그림이면 위 규칙대로 해.
+
+    실제 사물·동물 (치즈 고양이, 펭귄, 소방차 등)
+    - 아는 생김새대로 그려.
+    - 요청 끝에 [웹 참고 가능]이 붙어 있고, 생김새를 잘 몰라서 제대로 그리기 어려우면 그림 대신
+      {"needReference":"검색할 짧은 말"} 만 출력해도 돼. 이름 있는 캐릭터는 절대 검색하지 마.
     """;
 
     // The AI is sometimes off by a pixel or two: pad/trim up to 2 rows or columns, reject anything worse.
@@ -140,8 +154,63 @@ public static class Designer
 
     public static readonly string[] ImageExtensions = { ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp" };
 
+    public enum Kind { Look, NeedReference, Failed }
+    /// Look (+ note), a reference request (Query), or a friendly failure (Friendly; Detail only behind "자세히 보기").
+    public sealed record Outcome(Kind Kind, CustomLook Look = null, string Note = "", string Query = "",
+                                 string Friendly = "", string Detail = "", bool Auth = false);
+
+    public static Outcome Read(string reply, string error, bool referenceAllowed)
+    {
+        if (reply == null)
+        {
+            string e = error ?? "", l = e.ToLowerInvariant();
+            if (l.Contains("limit") || l.Contains("quota") || l.Contains("usage") || l.Contains("429"))
+                return new(Kind.Failed, Friendly: "AI 사용량이 다 찼나 봐. 나중에 다시 그려 보자!", Detail: e);
+            if (AIConnect.IsAuthError(e)) return new(Kind.Failed, Friendly: "AI 친구 연결이 끊겼나 봐. 다시 연결해 줄래?", Detail: e, Auth: true);
+            if (e.Contains("응답이 없") || e.Length == 0) return new(Kind.Failed, Friendly: "AI가 대답을 안 해 줬어. 조금 있다가 다시 해 볼까?", Detail: e);
+            return new(Kind.Failed, Friendly: "지금은 그림을 못 그렸어. 다시 해 볼까?", Detail: e);
+        }
+        int a = reply.IndexOf('{'), b = reply.LastIndexOf('}');
+        if (a >= 0 && b > a)
+        {
+            JsonObject obj = null;
+            try { obj = JsonNode.Parse(reply[a..(b + 1)]) as JsonObject; } catch { }
+            if (obj != null)
+            {
+                if (obj["needReference"] is JsonValue qv && obj["base"] == null)
+                {
+                    string q = qv.ToString().Trim();
+                    if (q.Length > 40) q = q[..40];
+                    if (referenceAllowed && q.Length > 0) return new(Kind.NeedReference, Query: q);
+                    return new(Kind.Failed, Friendly: "그건 생김새를 잘 몰라서 못 그렸어. 조금 더 자세히 말해 줄래?", Detail: "needReference: " + q);
+                }
+                if (Validate(obj) is CustomLook look)
+                {
+                    string note = ((obj["note"] as JsonValue)?.ToString() ?? "").Trim();
+                    if (note.Length > 120) note = note[..120];
+                    return new(Kind.Look, look, note);
+                }
+            }
+        }
+        return new(Kind.Failed, Friendly: "그림 모양이 조금 틀어졌어. 다시 그려 볼까?", Detail: reply.Length > 300 ? reply[..300] : reply);
+    }
+
+    public const string LookUpPrompt = "너는 그림 참고 자료를 찾는 도우미야. 웹 검색으로 주어진 실제 사물·동물의 일반적인 생김새(모양, 대표 색, 눈에 띄는 특징)를 찾아 한국어로 5줄 이내로 요약해. 이름 있는 캐릭터·작품·브랜드라면 찾지 말고 SKIP 한 단어만 출력해. 링크나 출처는 쓰지 마.";
+
+    /// Looks up the general appearance of a real thing or animal with the AI's web tools (approved on a card first).
+    public static void LookUp(string query, SynchronizationContext ui, Action<string> done)
+    {
+        var content = new JsonArray { new JsonObject { ["type"] = "text", ["text"] = "찾을 것: " + query } };
+        OneShot.Run(LookUpPrompt, content, ui, (reply, _) =>
+        {
+            string r = (reply ?? "").Trim();
+            done(r.Length == 0 || r.ToUpperInvariant().StartsWith("SKIP") ? null : (r.Length > 600 ? r[..600] : r));
+        }, tools: new[] { "WebSearch", "WebFetch" });
+    }
+
     /// One-shot call to the AI without tools (works in kid mode). `done` runs on the UI thread.
-    public static void Generate(string description, byte[] image, SynchronizationContext ui, Action<CustomLook, string> done)
+    public static void Generate(string description, byte[] image, SynchronizationContext ui, Action<Outcome> done,
+                                bool referenceAllowed = false, string reference = null)
     {
         var content = new JsonArray();
         if (image != null)
@@ -151,13 +220,10 @@ public static class Designer
                 ["source"] = new JsonObject { ["type"] = "base64", ["media_type"] = "image/png", ["data"] = Convert.ToBase64String(image) },
             });
         string ask = string.IsNullOrWhiteSpace(description) ? "이 그림과 비슷한 모습으로 만들어 줘." : description;
+        if (reference != null) ask += "\n\n참고한 생김새 (웹에서 찾은 일반 정보):\n" + reference;
+        if (referenceAllowed && reference == null) ask += "\n[웹 참고 가능]";
         content.Add(new JsonObject { ["type"] = "text", ["text"] = $"이런 모습의 캐릭터를 그려 줘: {ask}\nJSON만 출력해." });
-        OneShot.Run(Prompt, content, ui, (reply, error) =>
-        {
-            if (reply == null) { done(null, error); return; }
-            var look = Parse(reply);
-            done(look, look == null ? "그림 형식이 맞지 않았어요." : null);
-        });
+        OneShot.Run(Prompt, content, ui, (reply, error) => done(Read(reply, error, referenceAllowed && reference == null)));
     }
 
     /// "고양이 모습으로 바꿔 줘", "로봇으로 변신해" …

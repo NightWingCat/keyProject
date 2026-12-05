@@ -64,13 +64,14 @@ public sealed class App : ApplicationContext
         chat.OnChatClosed = () =>
         {
             pet.Leash = null;
-            if (Personality.State.TurnsSinceTune >= 2) RunTune();
+            if (Personality.State.TurnsSinceTune >= 4) RunTune();
         };
         chat.OnApproval = AnswerPermission;
         chat.OnChip = Chip;
         chat.OnChoice = i =>
         {
-            if (connectCard) { connectCard = false; ConnectChoice(i); } else DesignChoice(i);
+            if (connectCard) { connectCard = false; ConnectChoice(i); }
+            else if (designCard != DesignCard.None) { var c = designCard; designCard = DesignCard.None; DesignChoice(c, i); }
         };
         connectPoll.Tick += (_, _) => PollAI();
         chat.OnImage = png => StartDesign(null, png);
@@ -265,7 +266,7 @@ public sealed class App : ApplicationContext
         if (recentLines.Count > 40) recentLines.RemoveRange(0, recentLines.Count - 40);
         Personality.State.TurnsSinceTune++;
         store.Save();
-        if (Personality.State.TurnsSinceTune >= 6) RunTune();
+        if (Personality.State.TurnsSinceTune >= 10) RunTune();   // rare: it uses the user's AI
         if (Designer.IsRequest(text)) { StartDesign(text, null); return; }
         Grew(Companion.AddBond(Companion.Reason.Chat));
         pet.Emote = Emote.Think;
@@ -604,6 +605,7 @@ public sealed class App : ApplicationContext
     /// Lets the AI look at the recent conversation and nudge the traits (validated in Personality.Apply).
     void RunTune()
     {
+        if (!store.State.LearnPersonality) return;
         if (tuning || recentLines.Count < 2) return;
         tuning = true;
         Personality.Tune(recentLines.ToList(), store.State.KidMode, SynchronizationContext.Current, result =>
@@ -710,52 +712,108 @@ public sealed class App : ApplicationContext
     bool designing;
     (string text, byte[] image)? lastDesign;
 
-    void StartDesign(string description, byte[] image)
+    enum DesignCard { None, Ask, Reference, Preview, Failed }
+    DesignCard designCard;
+    string designQuery;
+
+    /// Look requests: AI check → usage notice (unless turned off) → draw → preview [적용] [취소] [다시 그려 줘].
+    void StartDesign(string description, byte[] image, bool confirmed = false)
     {
         if (!store.State.Hatched) { pet.Say("먼저 알에서 나와야 해요!"); return; }
         if (designing) { chat.Append(ChatForm.Role.System, "지금 그리는 중이야. 조금만 기다려 줘!"); return; }
-        if (aiStatus != AIStatus.Ok) { EnsureAI(true, () => StartDesign(description, image)); return; }
-        designing = true;
+        if (aiStatus != AIStatus.Ok) { EnsureAI(true, () => StartDesign(description, image, confirmed)); return; }
         lastDesign = (description, image);
         if (!chat.IsOpen) OpenChat();
+        if (!confirmed && store.State.DesignAsk)
+        {
+            designCard = DesignCard.Ask;
+            chat.ShowCard("🎨 새로 그리는 거라 AI 사용량(토큰)이 조금 들어! 그려 볼까?", "그려 줘", "취소", "그려 줘 · 다음부터 묻지 않기");
+            return;
+        }
+        Draw(null, !store.State.KidMode);
+    }
+
+    void Draw(string reference, bool referenceAllowed)
+    {
+        if (lastDesign is not { } d) return;
+        designing = true;
         chat.HideApproval();
-        chat.Append(ChatForm.Role.System, "🎨 새 모습을 그리는 중… (30초쯤 걸려요)");
+        chat.SetStatus(reference == null ? "새 모습 그리는 중" : "찾은 걸 보고 그리는 중");
         pet.Emote = Emote.Think;
-        Designer.Generate(description, image, SynchronizationContext.Current, (look, error) =>
+        Designer.Generate(d.text, d.image, SynchronizationContext.Current, o =>
         {
             designing = false;
             pet.Emote = Emote.None;
-            if (look == null)
+            chat.SetStatus(null);
+            switch (o.Kind)
             {
-                Look.Preview = null;
-                DinoSays("지금은 그림을 못 그렸어, 다시 해 볼까?");
-                if (!string.IsNullOrEmpty(error)) chat.Append(ChatForm.Role.Error, error);
-                chat.ShowChoice("다시 그려 볼까?");
-                return;
+                case Designer.Kind.Look:
+                    Look.Preview = o.Look;                     // the pet shows it right away as a preview
+                    DinoSays(o.Note.Length == 0 ? $"짜잔! '{o.Look.Name}' 모습이야. 어때?" : $"{o.Note} 이름은 '{o.Look.Name}'야. 어때?");
+                    designCard = DesignCard.Preview;
+                    chat.ShowChoice("이 모습으로 바꿀까?");
+                    break;
+                case Designer.Kind.NeedReference:
+                    designQuery = o.Query;
+                    designCard = DesignCard.Reference;
+                    chat.ShowCard($"🔎 '{o.Query}' 생김새를 웹에서 찾아보고 그려도 될까? (AI 사용량이 조금 더 들어)",
+                        "찾아보고 그려 줘", "취소", "그냥 그려 줘", "연결된 AI의 웹 검색 도구(WebSearch/WebFetch)로 생김새만 찾아요.");
+                    break;
+                default:
+                    Look.Preview = null;
+                    if (o.Auth)
+                    {
+                        aiStatus = AIStatus.LoggedOut;
+                        pendingAI = () => Draw(reference, referenceAllowed);
+                        OfferConnect(AIStatus.LoggedOut);
+                        return;
+                    }
+                    DinoSays(o.Friendly);
+                    designCard = DesignCard.Failed;
+                    chat.ShowCard(o.Friendly, "다시 그려 줘", "그만할래", null, o.Detail.Length == 0 ? null : o.Detail);
+                    break;
             }
-            Look.Preview = look;                       // the pet shows it right away as a preview
-            DinoSays($"짜잔! '{look.Name}' 모습이야. 어때?");
-            chat.ShowChoice("이 모습으로 바꿀까?");
-        });
+        }, referenceAllowed, reference);
     }
 
-    void DesignChoice(int i)
+    void DesignChoice(DesignCard card, int i)
     {
-        switch (i)
+        switch (card, i)
         {
-            case 0:   // apply
-                if (Look.Preview is not CustomLook look) { if (lastDesign is { } d) StartDesign(d.text, d.image); return; }
+            case (DesignCard.Ask, 0): Draw(null, !store.State.KidMode); break;
+            case (DesignCard.Ask, 2):
+                store.Update(s => s.DesignAsk = false);
+                chat.Append(ChatForm.Role.System, "다음부터는 묻지 않고 바로 그릴게. (오른쪽 클릭 → \"그리기 전에 사용량 안내\"로 다시 켤 수 있어)");
+                Draw(null, !store.State.KidMode);
+                break;
+            case (DesignCard.Reference, 0):
+                designing = true;
+                chat.SetStatus($"'{designQuery}' 찾아보는 중");
+                pet.Emote = Emote.Think;
+                Designer.LookUp(designQuery, SynchronizationContext.Current, r =>
+                {
+                    designing = false;
+                    chat.SetStatus(null);
+                    if (r == null) chat.Append(ChatForm.Role.System, "찾은 게 없어서 내가 아는 대로 그릴게.");
+                    Draw(r, false);
+                });
+                break;
+            case (DesignCard.Reference, 2): Draw(null, false); break;
+            case (DesignCard.Preview, 0):
+                if (Look.Preview is not CustomLook look) return;
                 store.Update(s => s.CustomLook = look);
                 Look.Preview = null;
                 tray.Icon = Sprite.DinoIcon(32);
                 pet.Celebrate();
                 DinoSays("이제 이 모습으로 지낼게! 🎨");
                 break;
-            case 2:   // again
+            case (DesignCard.Preview, 2):
+            case (DesignCard.Failed, 0):
                 Look.Preview = null;
-                if (lastDesign is { } d2) StartDesign(d2.text, d2.image);
+                chat.Append(ChatForm.Role.System, "다시 그리면 AI 사용량이 또 조금 들어.");
+                Draw(null, !store.State.KidMode);
                 break;
-            default:  // cancel
+            default:
                 Look.Preview = null;
                 chat.Append(ChatForm.Role.System, "원래 모습 그대로 있을게.");
                 break;
@@ -879,10 +937,12 @@ public sealed class App : ApplicationContext
         persona.DropDownItems.Add(new ToolStripSeparator());
         persona.DropDownItems.Add(Item("지금 내 성격은?", WhoAmI));
         persona.DropDownItems.Add(Item("배운 것 초기화", ForgetLearned));
+        persona.DropDownItems.Add(Item("대화로 성격 배우기 (AI 사용량 조금)", () => store.Update(x => x.LearnPersonality = !x.LearnPersonality), s.LearnPersonality));
         m.Items.Add(persona);
         m.Items.Add(Item("🎨 외형 바꾸기…", DesignFromMenu));
         if (s.CustomLook != null) m.Items.Add(Item("🦖 공룡으로 되돌리기", BackToDino));
         m.Items.Add(Item("성장 장식 보이기 (목도리·날개·왕관)", () => store.Update(x => x.ShowDecor = !x.ShowDecor), s.ShowDecor));
+        m.Items.Add(Item("그리기 전에 사용량 안내", () => store.Update(x => x.DesignAsk = !x.DesignAsk), s.DesignAsk));
         m.Items.Add(new ToolStripSeparator());
         m.Items.Add(Item(s.KidMode ? "🖥️ 컴퓨터 조작 켜기 (보호자 확인)…" : "✅ 컴퓨터 조작 켜짐 — 끄기", ToggleMode));
         m.Items.Add(Item("🔌 AI 연결하기", ConnectFromMenu));

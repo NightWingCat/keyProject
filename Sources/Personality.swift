@@ -147,14 +147,15 @@ enum Personality {
 
 /// A single tool-less `claude -p` request (works in kid mode). Used by Designer and Personality.
 enum OneShot {
-    static func run(system: String, content: [[String: Any]], timeout: TimeInterval = 180,
+    static func run(system: String, content: [[String: Any]], timeout: TimeInterval = 180, tools: [String] = [],
                     completion: @escaping (_ reply: String?, _ error: String?) -> Void) {
         guard let claude = Brain.findClaude() else { completion(nil, "Claude Code(claude)를 찾을 수 없어요."); return }
         let msg: [String: Any] = ["type": "user", "message": ["role": "user", "content": content]]
         let p = Process()
         p.executableURL = URL(fileURLWithPath: claude)
         p.arguments = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-                       "--tools", "", "--append-system-prompt", system]
+                       "--tools", tools.joined(separator: ","), "--append-system-prompt", system]
+            + (tools.isEmpty ? [] : ["--allowedTools", tools.joined(separator: ",")])   // already approved on a card
         p.currentDirectoryURL = URL(fileURLWithPath: NSTemporaryDirectory())
         var env = ProcessInfo.processInfo.environment
         let home = NSHomeDirectory()

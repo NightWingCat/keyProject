@@ -264,6 +264,7 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
     func showApproval(tool: String, summary: String) {
         choiceMode = false
         approvalLabel.toolTip = nil
+        alwaysButton.isHidden = false
         allowButton.setTitleText("허용"); denyButton.setTitleText("거부")
         approvalLabel.stringValue = "\(ChatPanel.friendly(tool)) 해도 될까?\n자세히: \(summary)"
         alwaysButton.setTitleText("이 대화에서 항상 허용")
@@ -277,6 +278,7 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
     func showChoice(_ text: String) {
         choiceMode = true
         approvalLabel.toolTip = nil
+        alwaysButton.isHidden = false
         approvalLabel.stringValue = text
         allowButton.setTitleText("적용"); denyButton.setTitleText("취소"); alwaysButton.setTitleText("다시 그려 줘")
         approval.isHidden = false
@@ -285,10 +287,16 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
 
     /// AI connection card: [primary] [나중에] [다시 확인]. `details` (commands, error text) only as a tooltip.
     func showConnect(_ text: String, primary: String, details: String?) {
+        showCard(text, primary, "나중에", "다시 확인", details: details)
+    }
+
+    /// A 2–3 button choice card (index 0, 1, 2 → onChoice). `details` only as a tooltip.
+    func showCard(_ text: String, _ b0: String, _ b1: String, _ b2: String?, details: String? = nil) {
         choiceMode = true
         approvalLabel.stringValue = text + (details == nil ? "" : "\nⓘ 자세히 보기: 여기에 마우스를 올려 봐")
         approvalLabel.toolTip = details
-        allowButton.setTitleText(primary); denyButton.setTitleText("나중에"); alwaysButton.setTitleText("다시 확인")
+        allowButton.setTitleText(b0); denyButton.setTitleText(b1); alwaysButton.setTitleText(b2 ?? "")
+        alwaysButton.isHidden = b2 == nil
         approval.isHidden = false
         layoutCard()
     }
@@ -297,7 +305,7 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
     private func layoutCard() {
         let inner = approval.frame.width - 20
         var rows: [[FlatButton]] = [[]], rowW: CGFloat = 0
-        for b in [allowButton!, denyButton!, alwaysButton!] {
+        for b in [allowButton!, denyButton!, alwaysButton!] where !b.isHidden {
             let w = max(70, ceil(b.attributedTitle.size().width) + 24)
             b.frame.size = NSSize(width: w, height: 28)
             if rowW > 0 && rowW + 6 + w > inner { rows.append([]); rowW = 0 }

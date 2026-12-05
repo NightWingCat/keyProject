@@ -7,7 +7,11 @@ static class Program
     {
         if (args.Contains("--selftest")) return SelfTest.Run();
 
-        using var mutex = new Mutex(true, "DinoPet.SingleInstance", out bool first);
+        // After a self-update the old exe may still be closing: wait for it instead of quitting.
+        bool afterUpdate = args.Contains("--after-update");
+        using var mutex = new Mutex(false, "DinoPet.SingleInstance");
+        bool first;
+        try { first = mutex.WaitOne(afterUpdate ? 20_000 : 0); } catch (AbandonedMutexException) { first = true; }
         if (!first) return 0;   // already running
 
         ApplicationConfiguration.Initialize();
@@ -50,6 +54,20 @@ static class SelfTest
         Check("plain command runs right away", !ActionQueue.NeedsQuiet("Bash", Cmd("ls ~/Desktop")));
         Check("windows sendkeys needs quiet", ActionQueue.NeedsQuiet("Bash", Cmd("powershell -c \"$w.SendKeys('a')\"")));
 
+        // look requests: notes, references, friendly failures
+        var body = new System.Text.Json.Nodes.JsonArray();
+        for (int r = 0; r < 24; r++) body.Add(r >= 6 && r <= 21 ? "...." + new string('g', 16) + "...." : new string('.', 24));
+        var lookJson = new System.Text.Json.Nodes.JsonObject { ["name"] = "주황용", ["note"] = "비슷한 느낌의 새 친구로 그려 봤어!", ["base"] = body }.ToJsonString();
+        var o1 = Designer.Read(lookJson, null, false);
+        Check("design: note kept with look", o1.Kind == Designer.Kind.Look && o1.Note.Contains("새 친구") && o1.Look.Name == "주황용");
+        var o2 = Designer.Read("{\"needReference\":\"치즈 고양이\"}", null, true);
+        Check("design: reference request", o2.Kind == Designer.Kind.NeedReference && o2.Query == "치즈 고양이");
+        Check("design: no reference when not allowed (kid mode)", Designer.Read("{\"needReference\":\"펭귄\"}", null, false).Kind == Designer.Kind.Failed);
+        var o4 = Designer.Read(null, "Invalid API key · Please run /login", false);
+        Check("design: auth failure → connect", o4.Auth && !o4.Friendly.Contains("API") && o4.Detail.Contains("login"));
+        Check("design: bad reply → friendly retry", Designer.Read("음… 못 그리겠어", null, false).Friendly.Contains("다시"));
+        Check("design: prompt has original-character rule", Designer.Prompt.Contains("복제본") && Designer.Prompt.Contains("needReference"));
+
         // updates
         Check("update: version compare", Updater.Compare("v1.2.10", "1.2.9") > 0 && Updater.Compare("1.1", "1.1.0") == 0 && Updater.Compare("v1.0.0", "1.1.0") < 0 && Updater.Compare("2.0.0-beta", "1.9.9") > 0);
         var rel = Updater.ParseRelease("{\"tag_name\":\"v1.2.0\",\"draft\":false,\"prerelease\":false,\"body\":\"새 기능\",\"assets\":[{\"name\":\"DinoPet-win-x64.exe\",\"browser_download_url\":\"https://example.com/a.exe\"},{\"name\":\"SHA256SUMS\",\"browser_download_url\":\"https://example.com/s\"}]}");
@@ -60,7 +78,15 @@ static class SelfTest
         Check("update: SHA256SUMS parse", sums.Count == 2 && sums.ContainsKey("DinoPet-mac.zip"));
         Check("update: SHA256 match accepted", Updater.Verify(blob, "DinoPet-win-x64.exe", sums));
         Check("update: SHA256 mismatch rejected", !Updater.Verify(System.Text.Encoding.UTF8.GetBytes("evil"), "DinoPet-win-x64.exe", sums) && !Updater.Verify(blob, "missing.exe", sums));
-        Check("update: version from VERSION file", Updater.Current == "1.1.0");
+        Check("update: version from VERSION file", Updater.Current != "0.0.0" && Updater.Current.Split('.').Length == 3);
+        // in-place swap on a copy (no start): old file kept as *.old.exe, new bytes in place
+        string tdir = Path.Combine(Path.GetTempPath(), "dinopet-swap-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tdir);
+        string fake = Path.Combine(tdir, "MyDino.exe");
+        File.WriteAllText(fake, "old");
+        var (sf, _) = Updater.Swap(System.Text.Encoding.UTF8.GetBytes("new"), fake, start: false);
+        Check("update: swap renames old and writes new", sf == Updater.Failure.None && File.ReadAllText(fake) == "new" && File.ReadAllText(Path.Combine(tdir, "MyDino.old.exe")) == "old");
+        try { Directory.Delete(tdir, true); } catch { }
 
         // AI connection status
         Check("ai: not found → missing", AIConnect.Classify(false, "", 0) == AIStatus.Missing);

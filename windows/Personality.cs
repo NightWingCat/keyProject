@@ -177,7 +177,8 @@ public static class Personality
 /// A single tool-less `claude -p` request (works in kid mode). Used by Designer and Personality.
 public static class OneShot
 {
-    public static void Run(string system, JsonArray content, SynchronizationContext ui, Action<string, string> done, int timeoutMs = 180_000)
+    public static void Run(string system, JsonArray content, SynchronizationContext ui, Action<string, string> done, int timeoutMs = 180_000,
+                           string[] tools = null)
     {
         void Finish(string r, string e) => ui.Post(_ => done(r, e), null);
         var found = Brain.FindClaude();
@@ -200,8 +201,11 @@ public static class OneShot
                 if (viaCmd) { psi.FileName = Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe"; psi.ArgumentList.Add("/c"); psi.ArgumentList.Add(exe); }
                 else psi.FileName = exe;
                 foreach (var a in prefix) psi.ArgumentList.Add(a);
-                foreach (var a in new[] { "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--tools", "", "--append-system-prompt" })
+                string toolList = tools == null ? "" : string.Join(",", tools);
+                foreach (var a in new[] { "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--tools", toolList })
                     psi.ArgumentList.Add(a);
+                if (toolList.Length > 0) { psi.ArgumentList.Add("--allowedTools"); psi.ArgumentList.Add(toolList); }   // already approved on a card
+                psi.ArgumentList.Add("--append-system-prompt");
                 psi.ArgumentList.Add(viaCmd ? system.Replace("\r", "").Replace("\n", " ") : system);
 
                 using var p = Process.Start(psi);

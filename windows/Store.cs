@@ -27,6 +27,8 @@ public sealed class PetState
     public string MoveRule { get; set; } = "floor";   // "floor" | "desktop"
     public CustomLook CustomLook { get; set; }          // a look drawn by the AI instead of the dinosaur
     public bool ShowDecor { get; set; } = true;          // growth decorations (scarf, wings, crown)
+    public bool DesignAsk { get; set; } = true;          // ask (AI usage notice) before drawing a new look
+    public bool LearnPersonality { get; set; } = true;   // background personality tuning calls
     public string Activity { get; set; } = "normal";     // "calm" | "normal" | "lively"
     public PersonalityState Personality { get; set; } = new();
 }

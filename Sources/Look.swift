@@ -50,7 +50,8 @@ enum Designer {
     static let prompt = """
     너는 데스크톱 펫용 24×24 도트(픽셀) 캐릭터 디자이너야. 사용자가 글이나 그림으로 원하는 모습을 주면, 그 느낌을 살린 귀여운 오리지널 캐릭터를 그려.
     반드시 JSON 하나만 출력해. 설명이나 코드 블록 표시 없이 이 형식 그대로:
-    {"name":"짧은 한국어 이름","base":[24줄],"blink":[24줄],"walk":[24줄],"talk":[24줄]}
+    {"name":"짧은 한국어 이름","note":"","base":[24줄],"blink":[24줄],"walk":[24줄],"talk":[24줄]}
+    (note는 보통 빈 문자열. 아래 '이름 있는 캐릭터'일 때만 친구에게 하는 한마디를 넣어.)
 
     규칙
     - 각 프레임은 문자열 24개, 각 문자열은 정확히 24글자. 한 글자 = 한 픽셀.
@@ -67,7 +68,20 @@ enum Designer {
     - blink: base와 같고 눈만 감은 모습(눈 자리를 몸 색이나 가로줄로).
     - walk: base와 같고 다리·아랫부분만 걷는 자세로 살짝 다르게.
     - talk: base와 같고 입을 벌린 모습.
-    - 무섭거나 폭력적인 모습은 그리지 마. 실존 캐릭터나 브랜드를 그대로 베끼지 말고 비슷한 느낌의 오리지널로 만들어.
+    - 무섭거나 폭력적인 모습은 그리지 마.
+
+    이름 있는 기존 캐릭터 (애니·게임·만화·영화·브랜드 마스코트 등)
+    - 원작을 그대로 그리거나, 색이나 부분만 조금 바꾼 사실상 복제본도 만들지 마.
+    - 넓은 특징(동물 종류, 대표 색, 크기, 분위기)만 살려서 확실히 새로운 오리지널 캐릭터를 그려.
+      원작 고유의 무늬·장신구·실루엣·로고·이름·대사는 넣지 마.
+    - name은 원작 이름이 아닌 새 이름으로 짓고, note에 친구 말투로 한마디를 써.
+      예: "그 캐릭터를 그대로 그리진 못하지만, 비슷한 느낌의 나만의 새 친구로 그려 봤어!"
+    - 사용자가 첨부한 그림이 직접 그린 그림이면 그 모습대로 픽셀로 옮겨도 돼. 유명 캐릭터 그림이면 위 규칙대로 해.
+
+    실제 사물·동물 (치즈 고양이, 펭귄, 소방차 등)
+    - 아는 생김새대로 그려.
+    - 요청 끝에 [웹 참고 가능]이 붙어 있고, 생김새를 잘 몰라서 제대로 그리기 어려우면 그림 대신
+      {"needReference":"검색할 짧은 말"} 만 출력해도 돼. 이름 있는 캐릭터는 절대 검색하지 마.
     """
 
     /// Checks size, characters and that the figure is not (almost) empty. Missing frames fall back to `base`.
@@ -120,17 +134,63 @@ enum Designer {
         return rep.representation(using: .png, properties: [:])
     }
 
+    enum Outcome {
+        case look(CustomLook, note: String)
+        case needReference(String)
+        /// `friendly` for the chat, `detail` (raw error) only behind "자세히 보기".
+        case failed(friendly: String, detail: String, auth: Bool)
+    }
+
+    /// Reads the AI's reply: a look (with an optional note), a reference request, or a friendly failure.
+    static func outcome(reply: String?, error: String?, referenceAllowed: Bool) -> Outcome {
+        guard let reply else {
+            let e = error ?? ""
+            let l = e.lowercased()
+            if l.contains("limit") || l.contains("quota") || l.contains("usage") || l.contains("429") {
+                return .failed(friendly: "AI 사용량이 다 찼나 봐. 나중에 다시 그려 보자!", detail: e, auth: false)
+            }
+            if AIConnect.isAuthError(e) { return .failed(friendly: "AI 친구 연결이 끊겼나 봐. 다시 연결해 줄래?", detail: e, auth: true) }
+            if e.contains("응답이 없") || e.isEmpty { return .failed(friendly: "AI가 대답을 안 해 줬어. 조금 있다가 다시 해 볼까?", detail: e, auth: false) }
+            return .failed(friendly: "지금은 그림을 못 그렸어. 다시 해 볼까?", detail: e, auth: false)
+        }
+        if let a = reply.firstIndex(of: "{"), let b = reply.lastIndex(of: "}"), a < b,
+           let obj = try? JSONSerialization.jsonObject(with: Data(reply[a...b].utf8)) as? [String: Any] {
+            if let q = obj["needReference"] as? String, obj["base"] == nil {
+                let query = String(q.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
+                if referenceAllowed && !query.isEmpty { return .needReference(query) }
+                return .failed(friendly: "그건 생김새를 잘 몰라서 못 그렸어. 조금 더 자세히 말해 줄래?", detail: "needReference: \(query)", auth: false)
+            }
+            if let look = validate(obj) {
+                let note = String((obj["note"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))
+                return .look(look, note: note)
+            }
+        }
+        return .failed(friendly: "그림 모양이 조금 틀어졌어. 다시 그려 볼까?", detail: String(reply.prefix(300)), auth: false)
+    }
+
     /// One-shot call to the AI without tools (works in kid mode). `completion` runs on the main queue.
-    static func generate(description: String?, image: Data?, completion: @escaping (CustomLook?, String?) -> Void) {
+    static func generate(description: String?, image: Data?, referenceAllowed: Bool = false, reference: String? = nil,
+                         completion: @escaping (Outcome) -> Void) {
         var content: [[String: Any]] = []
         if let image {
             content.append(["type": "image", "source": ["type": "base64", "media_type": "image/png", "data": image.base64EncodedString()]])
         }
-        let ask = (description?.isEmpty == false ? description! : "이 그림과 비슷한 모습으로 만들어 줘.")
+        var ask = (description?.isEmpty == false ? description! : "이 그림과 비슷한 모습으로 만들어 줘.")
+        if let reference { ask += "\n\n참고한 생김새 (웹에서 찾은 일반 정보):\n\(reference)" }
+        if referenceAllowed && reference == nil { ask += "\n[웹 참고 가능]" }
         content.append(["type": "text", "text": "이런 모습의 캐릭터를 그려 줘: \(ask)\nJSON만 출력해."])
         OneShot.run(system: prompt, content: content) { reply, error in
-            guard let reply else { completion(nil, error); return }
-            if let look = parse(reply) { completion(look, nil) } else { completion(nil, "그림 형식이 맞지 않았어요.") }
+            completion(outcome(reply: reply, error: error, referenceAllowed: referenceAllowed && reference == nil))
+        }
+    }
+
+    static let lookUpPrompt = "너는 그림 참고 자료를 찾는 도우미야. 웹 검색으로 주어진 실제 사물·동물의 일반적인 생김새(모양, 대표 색, 눈에 띄는 특징)를 찾아 한국어로 5줄 이내로 요약해. 이름 있는 캐릭터·작품·브랜드라면 찾지 말고 SKIP 한 단어만 출력해. 링크나 출처는 쓰지 마."
+
+    /// Looks up the general appearance of a real thing or animal with the AI's web tools (approved on a card first).
+    static func lookUp(_ query: String, completion: @escaping (String?) -> Void) {
+        OneShot.run(system: lookUpPrompt, content: [["type": "text", "text": "찾을 것: \(query)"]], tools: ["WebSearch", "WebFetch"]) { reply, _ in
+            let r = reply?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            completion(r.isEmpty || r.uppercased().hasPrefix("SKIP") ? nil : String(r.prefix(600)))
         }
     }
 
