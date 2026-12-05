@@ -173,7 +173,7 @@ public sealed class ChatForm : Form
     {
         var s = Store.Shared.State;
         header.Text = $"🦖 {s.Name} · {Companion.Current.Name} {Companion.HeartsText}";
-        Text = s.KidMode ? $"{s.Name}와 이야기" : $"{s.Name} (보호자 모드)";
+        Text = s.KidMode ? $"{s.Name}와 이야기" : $"{s.Name} · 컴퓨터 조작 켜짐";
     }
 
     void SendTapped()

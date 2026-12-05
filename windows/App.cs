@@ -332,13 +332,26 @@ public sealed class App : ApplicationContext
         }
         m.Items.Add(voice);
         m.Items.Add(Item("효과음", () => store.Update(x => x.Sound = !x.Sound), s.Sound));
+        var move = new ToolStripMenuItem("이동 규칙");
+        bool desktop = s.MoveRule == "desktop";
+        move.DropDownItems.Add(Item("바닥 (작업 표시줄 위를 걸어요)", () => SetMoveRule("floor"), !desktop));
+        move.DropDownItems.Add(Item("전체 (바탕화면 어디든 걸어요)", () => SetMoveRule("desktop"), desktop));
+        m.Items.Add(move);
         m.Items.Add(new ToolStripSeparator());
-        m.Items.Add(Item(s.KidMode ? "👨‍👩‍👧 보호자 모드 켜기 (PC 제어)…" : "🧒 어린이 모드로 돌아가기", ToggleMode));
+        m.Items.Add(Item(s.KidMode ? "🖥️ 컴퓨터 조작 켜기 (보호자 확인)…" : "✅ 컴퓨터 조작 켜짐 — 끄기", ToggleMode));
         m.Items.Add(Item("이름 바꾸기…", Rename));
         m.Items.Add(Item("알부터 다시 시작…", ResetEgg));
         m.Items.Add(new ToolStripSeparator());
         m.Items.Add(Item("종료", ExitThread));
         return m;
+    }
+
+    void SetMoveRule(string rule)
+    {
+        if (store.State.MoveRule == rule) return;
+        store.Update(x => x.MoveRule = rule);
+        pet.MoveRuleChanged();
+        pet.Say(rule == "desktop" ? "이제 바탕화면 어디든 놀러 갈래! 🦖" : "바닥에서 놀게!", 2.5, speak: false);
     }
 
     static ToolStripMenuItem Item(string text, Action a, bool check = false)
@@ -356,12 +369,12 @@ public sealed class App : ApplicationContext
             store.Update(s => s.KidMode = true);
             brain.Reset();
             chat.RefreshHeader();
-            chat.Append(ChatForm.Role.System, "어린이 모드로 바뀌었어. 이제 대화만 할게.");
+            chat.Append(ChatForm.Role.System, "컴퓨터 조작을 껐어요. 이제 대화만 할게요.");
             return;
         }
         int a = Rng.Next(12, 20), b = Rng.Next(3, 10);
         string answer = Prompt.Ask("보호자 확인",
-            $"보호자 모드에서는 공룡이 명령 실행과 앱 조작을 할 수 있어요 (실행 전마다 허용 여부를 물어봐요).\n\n{a} × {b} = ?", "");
+            $"컴퓨터 조작을 켜면 공룡이 명령 실행과 앱 조작을 할 수 있어요 (실행 전마다 허용 여부를 물어봐요).\n\n{a} × {b} = ?", "");
         if (answer == null) return;
         if (!int.TryParse(answer.Trim(), out int got) || got != a * b)
         {
@@ -371,7 +384,7 @@ public sealed class App : ApplicationContext
         store.Update(s => s.KidMode = false);
         brain.Reset();
         chat.RefreshHeader();
-        chat.Append(ChatForm.Role.System, "보호자 모드: PC 제어가 켜졌어요. 실행 전마다 허용 카드가 떠요.");
+        chat.Append(ChatForm.Role.System, "이제 컴퓨터 조작을 도와줄 수 있어요. 실행하기 전에 매번 물어볼게요.");
     }
 
     void Rename()

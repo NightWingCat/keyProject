@@ -24,6 +24,7 @@ public sealed class PetState
     public int PetToday { get; set; }
     public int ChatBondToday { get; set; }
     public string LastVisitDay { get; set; } = "";
+    public string MoveRule { get; set; } = "floor";   // "floor" | "desktop"
 }
 
 /// Saves the pet to %APPDATA%\DinoPet\state.json (same keys as the macOS state file).

@@ -162,6 +162,8 @@ final class PetController: NSObject {
     private var standing: Platform?        // the surface the dino is on (nil while airborne)
     private var lastScan: TimeInterval = -1
     private var climbAfterWalk = false
+    private var walkTargetY: CGFloat = 0
+    private var restY: CGFloat?            // desktop rule: the height the dino stands at
     private var climbRight = true
     private var climbTop: CGFloat = 0
     private var lastInteraction = Date()
@@ -204,7 +206,7 @@ final class PetController: NSObject {
         let size = NSSize(width: CGFloat(canvasW) * s, height: CGFloat(canvasH) * s)
         window.setContentSize(size)
         view.frame = NSRect(origin: .zero, size: size)
-        if mode != .drag && mode != .air && mode != .climb { pos.y = standY(standing) }
+        if mode != .drag && mode != .air && mode != .climb { pos.y = restingY() }
         window.setFrameOrigin(pos)
         view.needsDisplay = true
     }
@@ -224,6 +226,24 @@ final class PetController: NSObject {
 
     /// Window origin y while standing on `p`.
     private func standY(_ p: Platform?) -> CGFloat { (p?.y ?? currentScreen().visibleFrame.minY) - CGFloat(scale) }
+    /// "floor": floor + window tops. "desktop": roam the whole desktop in 2D, staying where it is put.
+    var desktop: Bool { Store.shared.state.moveRule == "desktop" }
+    private func standRange() -> ClosedRange<CGFloat> {
+        let vf = currentScreen().visibleFrame
+        let top = vf.maxY - CGFloat(canvasH) * CGFloat(scale) + CGFloat(spriteY) * CGFloat(scale)
+        return groundY()...max(groundY(), top)
+    }
+    /// Window origin y when not jumping: the surface below, or (desktop rule) wherever it was put down.
+    private func restingY() -> CGFloat {
+        guard desktop, let r = restY else { return standY(standing) }
+        let range = standRange()
+        return min(max(r, range.lowerBound), range.upperBound)
+    }
+    func moveRuleChanged() {
+        restY = pos.y
+        if mode == .walk { setMode(.idle) }
+        if !desktop && (mode == .idle || mode == .sleep) { standing = nil; vx = 0; vy = 0; setMode(.air) }   // drop down
+    }
     private var feetX: CGFloat { pos.x + CGFloat(spriteX + 12) * CGFloat(scale) }
     private func floorPlatform() -> Platform {
         let vf = currentScreen().visibleFrame
@@ -234,7 +254,7 @@ final class PetController: NSObject {
     /// the window it stands on (or falling when that window moves away or closes).
     private func rescan() {
         platforms = Platforms.scan(dinoHeight: 26 * CGFloat(scale))
-        guard let cur = standing, mode != .air, mode != .drag, mode != .climb else { return }
+        guard !desktop, let cur = standing, mode != .air, mode != .drag, mode != .climb else { return }
         if cur.win == -1 { standing = platforms.first(where: { $0.win == -1 && $0.contains(feetX) }) ?? floorPlatform(); return }
         let dx = (platforms.first(where: { $0.win == cur.win })?.winX ?? cur.winX) - cur.winX
         let fx = feetX + dx
@@ -297,7 +317,7 @@ final class PetController: NSObject {
         lastInteraction = Date()
         facingRight = true
         if standing == nil { standing = floorPlatform() }
-        pos.y = standY(standing)
+        pos.y = restingY()
         setMode(.eat)
     }
 
@@ -324,7 +344,7 @@ final class PetController: NSObject {
     }
 
     func beginDrag() {
-        guard mode != .hatching else { return }
+        guard mode != .hatching && mode != .egg else { return }   // dragging the egg must not skip hatching
         lastInteraction = Date()
         setMode(.drag)
     }
@@ -340,10 +360,14 @@ final class PetController: NSObject {
         guard mode == .drag else { return }
         vy = 0; vx = 0
         standing = nil
-        setMode(.air)
+        restY = pos.y
+        setMode(desktop ? .idle : .air)          // desktop rule: stays where it was put
     }
 
-    func jump(_ v: CGFloat) { vy = v * CGFloat(scale) / 4; vx = 0; standing = nil; setMode(.air) }
+    func jump(_ v: CGFloat) {
+        if mode != .air { restY = pos.y }    // desktop rule: land back where it jumped from
+        vy = v * CGFloat(scale) / 4; vx = 0; standing = nil; setMode(.air)
+    }
 
     func wake() { if mode == .sleep { setMode(.idle) }; lastInteraction = Date() }
 
@@ -371,6 +395,7 @@ final class PetController: NSObject {
         window.orderFrontRegardless()
         vy = 0; vx = 0
         standing = nil
+        restY = pos.y
         if mode != .egg && mode != .hatching { setMode(.air) }
     }
 
@@ -414,22 +439,21 @@ final class PetController: NSObject {
             if Date().timeIntervalSince(lastInteraction) > 120 && emote == .none { setMode(.sleep); break }
             if modeTime > idleFor {
                 let r = Double.random(in: 0...1)
-                let onFloor = (standing?.win ?? -1) == -1
-                if r < 0.3, Store.shared.state.roam, Date() > talkingUntil, let p = hopCandidate() {
+                if r < 0.3, !desktop, Store.shared.state.roam, Date() > talkingUntil, let p = hopCandidate() {
                     hop(to: p)
-                } else if r < 0.42, onFloor, Store.shared.state.roam, Date() > talkingUntil {
-                    // walk to the nearer screen edge and climb the wall
-                    climbRight = feetX > vf.midX
-                    walkTarget = climbRight ? vf.maxX - CGFloat(spriteX + 24) * s : vf.minX - CGFloat(spriteX) * s
-                    facingRight = climbRight
-                    climbAfterWalk = true
-                    setMode(.walk)
                 } else if r < 0.75 {
                     let plat = standing ?? floorPlatform()
                     let half = CGFloat(spriteX + 12) * s
                     let minX = max(vf.minX - CGFloat(spriteX) * s, plat.minX + 8 * s - half)
                     let maxX = min(vf.maxX - window.frame.width + CGFloat(spriteX) * s, plat.maxX - 8 * s - half)
                     walkTarget = CGFloat.random(in: min(minX, maxX)...max(minX, maxX))
+                    walkTargetY = pos.y
+                    if desktop {
+                        let all = standRange(), reach = vf.height * 0.4
+                        let lo = max(all.lowerBound, pos.y - reach), hi = min(all.upperBound, pos.y + reach)
+                        walkTargetY = CGFloat.random(in: lo...max(lo, hi))
+                        walkTarget = CGFloat.random(in: (vf.minX - CGFloat(spriteX) * s)...(vf.maxX - window.frame.width + CGFloat(spriteX) * s))
+                    }
                     facingRight = walkTarget > pos.x
                     setMode(.walk)
                 } else {
@@ -438,19 +462,19 @@ final class PetController: NSObject {
                 }
             }
         case .walk:
-            if stayStill { climbAfterWalk = false; setMode(.idle); break }
-            let speed = 9 * s
-            let step = speed * CGFloat(dt)
-            if abs(walkTarget - pos.x) <= step {
+            if stayStill { setMode(.idle); break }
+            let step = 9 * s * CGFloat(dt)
+            let dx = walkTarget - pos.x, dy = desktop ? walkTargetY - pos.y : 0
+            let dist = hypot(dx, dy)
+            if dist <= step {
                 pos.x = walkTarget
-                if climbAfterWalk {
-                    climbAfterWalk = false
-                    climbTop = pos.y + CGFloat.random(in: 0.25...0.65) * vf.height
-                    standing = nil
-                    setMode(.climb)
-                } else { setMode(.idle) }
+                if desktop { pos.y = walkTargetY; restY = pos.y }
+                setMode(.idle)
+            } else {
+                pos.x += dx / dist * step
+                if desktop { pos.y += dy / dist * step; restY = pos.y }
+                if abs(dx) > 0.5 { facingRight = dx > 0 }
             }
-            else { pos.x += walkTarget > pos.x ? step : -step }
         case .climb:
             if stayStill { break }
             if pos.y < climbTop {
@@ -473,7 +497,13 @@ final class PetController: NSObject {
             pos.y += vy * CGFloat(dt)
             pos.x += vx * CGFloat(dt)
             if vx != 0 { facingRight = vx > 0 }
-            if vy <= 0 {
+            if vy <= 0 && desktop {
+                let rest = restingY()
+                if pos.y <= rest {
+                    pos.y = rest; vx = 0
+                    if vy < -260 * s / 4 { vy = -vy * 0.3 } else { vy = 0; setMode(.idle) }
+                }
+            } else if vy <= 0 {
                 let fx = feetX
                 let surfaces = platforms.isEmpty ? [floorPlatform()] : platforms
                 if let land = surfaces.filter({ $0.contains(fx) && standY($0) <= oldY + 0.5 && standY($0) >= pos.y })
@@ -492,7 +522,7 @@ final class PetController: NSObject {
         let minX = vf.minX - CGFloat(spriteX) * s
         let maxX = vf.maxX - window.frame.width + CGFloat(spriteX) * s
         if mode != .drag { pos.x = max(minX, min(pos.x, maxX)) }
-        if mode != .drag && mode != .air && mode != .climb { pos.y = standY(standing) }
+        if mode != .drag && mode != .air && mode != .climb { pos.y = restingY() }
 
         if Platforms.trace, Int(clock * 30) % 30 == 0 {
             print(String(format: "trace t=%.0f mode=%@ x=%.0f y=%.0f on=%d plats=%d", clock, "\(mode)", pos.x, pos.y, standing?.win ?? -2, platforms.count))

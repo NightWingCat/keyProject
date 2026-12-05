@@ -2,7 +2,7 @@ using System.Drawing;
 
 namespace DinoPet;
 
-public enum Mode { Egg, Hatching, Idle, Walk, Sleep, Drag, Air, Eat, Climb }
+public enum Mode { Egg, Hatching, Idle, Walk, Sleep, Drag, Air, Eat }
 public enum Emote { None, Think, Bang, Heart, Sleep }
 
 /// The transparent always-on-top window the dinosaur lives in, plus its behaviour.
@@ -26,8 +26,8 @@ public sealed class PetForm : Form
     double vx, vy;
     bool facingRight = true;
     double modeTime, idleFor = 3, walkTarget, clock;
-    bool climbAfterWalk, climbRight;
-    double climbTop;
+    double walkTargetY;         // desktop rule: walks in 2D toward (walkTarget, walkTargetY)
+    double restY = double.NaN;  // desktop rule: the height the dino stands at
     DateTime lastInteraction = DateTime.Now;
     double celebrateUntil, lastPet = -10;
     int crack;
@@ -37,6 +37,7 @@ public sealed class PetForm : Form
 
     // mouse
     Point downScreen; double downX, downY; bool mouseDown, dragging;
+    bool eggHeld;               // the egg is being carried: it moves but stays an egg (no hatch skip)
     Point? lastMove; double strokeDistance;
 
     public PetForm()
@@ -86,13 +87,39 @@ public sealed class PetForm : Form
 
     /// Window y while standing on the bottom of the work area (sprite feet row = canvas row 28).
     double GroundY() => CurrentScreen().WorkingArea.Bottom - (CanvasH - 1) * S;
+
+    /// "floor": walk along the bottom of the work area. "desktop": roam the whole desktop in 2D.
+    static bool Desktop => Store.Shared.State.MoveRule == "desktop";
+
+    /// Highest and lowest window y the dino may stand at.
+    (double top, double bottom) StandRange()
+    {
+        var wa = CurrentScreen().WorkingArea;
+        return (wa.Top - SpriteY * S, GroundY());
+    }
+
+    /// Where the dino stands when not jumping: the floor, or (desktop rule) wherever it was put down.
+    double RestY()
+    {
+        if (!Desktop || double.IsNaN(restY)) return GroundY();
+        var (top, bottom) = StandRange();
+        return Math.Max(top, Math.Min(restY, bottom));
+    }
+
+    /// Called when the move rule changes from the menu.
+    public void MoveRuleChanged()
+    {
+        restY = py;
+        if (Mode == Mode.Walk) SetMode(Mode.Idle);
+        if (!Desktop && Mode is Mode.Idle or Mode.Sleep) { vx = vy = 0; SetMode(Mode.Air); }   // drop to the floor
+    }
     double FeetX => px + (SpriteX + 12) * S;
 
     public Rectangle SpriteRect => new((int)(px + SpriteX * S), (int)(py + SpriteY * S), 24 * S, 24 * S);
 
     public void Resized()
     {
-        if (Mode != Mode.Drag && Mode != Mode.Air && Mode != Mode.Climb) py = GroundY();
+        if (Mode != Mode.Drag && Mode != Mode.Air) py = RestY();
         Render();
     }
 
@@ -124,7 +151,7 @@ public sealed class PetForm : Form
         lastInteraction = DateTime.Now;
         facingRight = true;
         vx = vy = 0;
-        py = GroundY();
+        py = RestY();
         SetMode(Mode.Eat);
     }
 
@@ -154,7 +181,11 @@ public sealed class PetForm : Form
         }
     }
 
-    public void Jump(double v) { vy = v * S / 4; vx = 0; SetMode(Mode.Air); }
+    public void Jump(double v)
+    {
+        if (Mode != Mode.Air) restY = py;   // desktop rule: land back where it jumped from
+        vy = v * S / 4; vx = 0; SetMode(Mode.Air);
+    }
     public void Wake() { if (Mode == Mode.Sleep) SetMode(Mode.Idle); lastInteraction = DateTime.Now; }
     public void ForceSleep() { if (Mode is Mode.Idle or Mode.Walk) SetMode(Mode.Sleep); }
 
@@ -171,6 +202,7 @@ public sealed class PetForm : Form
         var wa = Screen.FromPoint(Cursor.Position).WorkingArea;
         px = wa.Left + wa.Width / 2.0 - CanvasW * S / 2.0;
         py = wa.Top + wa.Height / 2.0;
+        restY = py;
         vx = vy = 0;
         if (Mode is not (Mode.Egg or Mode.Hatching)) SetMode(Mode.Air);
     }
@@ -206,9 +238,10 @@ public sealed class PetForm : Form
             int dx = p.X - downScreen.X, dy = p.Y - downScreen.Y;
             if (!dragging && Math.Sqrt(dx * dx + dy * dy) > 4 && Mode != Mode.Hatching)
             {
-                dragging = true; lastInteraction = DateTime.Now; SetMode(Mode.Drag);
+                dragging = true; lastInteraction = DateTime.Now;
+                if (Mode == Mode.Egg) eggHeld = true; else SetMode(Mode.Drag);
             }
-            if (dragging && Mode == Mode.Drag) { px = downX + dx; py = downY + dy; Render(); OnMoved?.Invoke(); }
+            if (dragging && (Mode == Mode.Drag || eggHeld)) { px = downX + dx; py = downY + dy; Render(); OnMoved?.Invoke(); }
             return;
         }
         // moving the mouse back and forth over the dinosaur = petting
@@ -224,7 +257,16 @@ public sealed class PetForm : Form
         if (e.Button != MouseButtons.Left || !mouseDown) return;
         mouseDown = false;
         Capture = false;
-        if (dragging) { if (Mode == Mode.Drag) { vx = vy = 0; SetMode(Mode.Air); } }
+        if (dragging)
+        {
+            if (eggHeld) { eggHeld = false; restY = py; }  // the egg is set back down (floor rule: on the floor)
+            else if (Mode == Mode.Drag)
+            {
+                vx = vy = 0;
+                restY = py;
+                SetMode(Desktop ? Mode.Idle : Mode.Air);   // desktop rule: stays where it was put
+            }
+        }
         else Clicked();
         dragging = false;
     }
@@ -272,19 +314,19 @@ public sealed class PetForm : Form
                 if (modeTime > idleFor)
                 {
                     double r = rng.NextDouble();
-                    if (r < 0.12 && DateTime.Now > TalkingUntil)
-                    {
-                        // walk to the nearer screen edge and climb the wall
-                        climbRight = FeetX > wa.Left + wa.Width / 2.0;
-                        walkTarget = climbRight ? wa.Right - (SpriteX + 24) * s : wa.Left - SpriteX * s;
-                        facingRight = climbRight;
-                        climbAfterWalk = true;
-                        SetMode(Mode.Walk);
-                    }
-                    else if (r < 0.6)
+                    if (r < 0.6)
                     {
                         double minX = wa.Left - SpriteX * s, maxX = wa.Right - W + SpriteX * s;
                         walkTarget = minX + rng.NextDouble() * (maxX - minX);
+                        if (Desktop)
+                        {
+                            var (top, bottom) = StandRange();
+                            // short-ish strolls: stay within ~40% of the screen height from here
+                            double reach = wa.Height * 0.4;
+                            double lo = Math.Max(top, py - reach), hi = Math.Min(bottom, py + reach);
+                            walkTargetY = lo + rng.NextDouble() * Math.Max(0, hi - lo);
+                        }
+                        else walkTargetY = py;
                         facingRight = walkTarget > px;
                         SetMode(Mode.Walk);
                     }
@@ -297,33 +339,26 @@ public sealed class PetForm : Form
                 break;
 
             case Mode.Walk:
-                if (StayStill) { climbAfterWalk = false; SetMode(Mode.Idle); break; }
+            {
+                if (StayStill) { SetMode(Mode.Idle); break; }
                 double step = 9 * s * dt;
-                if (Math.Abs(walkTarget - px) <= step)
+                double dx = walkTarget - px, dy = Desktop ? walkTargetY - py : 0;
+                double dist = Math.Sqrt(dx * dx + dy * dy);
+                if (dist <= step)
                 {
                     px = walkTarget;
-                    if (climbAfterWalk)
-                    {
-                        climbAfterWalk = false;
-                        climbTop = py - (0.25 + rng.NextDouble() * 0.4) * wa.Height;
-                        SetMode(Mode.Climb);
-                    }
-                    else SetMode(Mode.Idle);
+                    if (Desktop) py = walkTargetY;
+                    restY = py;
+                    SetMode(Mode.Idle);
                 }
-                else px += walkTarget > px ? step : -step;
-                break;
-
-            case Mode.Climb:
-                if (StayStill) break;
-                if (py > climbTop) { py = Math.Max(climbTop, py - 10 * s * dt); modeTime = 0; }
-                else if (modeTime > 2.2)
+                else
                 {
-                    vx = (climbRight ? -1 : 1) * 110.0 * s / 4;
-                    vy = 140.0 * s / 4;
-                    facingRight = !climbRight;
-                    SetMode(Mode.Air);
+                    px += dx / dist * step;
+                    if (Desktop) { py += dy / dist * step; restY = py; }
+                    if (Math.Abs(dx) > 0.5) facingRight = dx > 0;
                 }
                 break;
+            }
 
             case Mode.Sleep:
                 if (Emote != Emote.None && Emote != Emote.Sleep) SetMode(Mode.Idle);
@@ -337,7 +372,7 @@ public sealed class PetForm : Form
                 py -= vy * dt;
                 px += vx * dt;
                 if (vx != 0) facingRight = vx > 0;
-                double ground = GroundY();
+                double ground = RestY();
                 if (vy <= 0 && py >= ground)
                 {
                     py = ground;
@@ -350,9 +385,10 @@ public sealed class PetForm : Form
 
         // keep on screen
         double minPx = wa.Left - SpriteX * s, maxPx = wa.Right - W + SpriteX * s;
-        if (Mode != Mode.Drag) px = Math.Max(minPx, Math.Min(px, maxPx));
-        if (Mode is not (Mode.Drag or Mode.Air or Mode.Climb)) py = GroundY();
-        if (Mode != Mode.Drag && py < wa.Top - SpriteY * s) { py = wa.Top - SpriteY * s; if (vy > 0) vy = 0; }
+        bool held = Mode == Mode.Drag || eggHeld;
+        if (!held) px = Math.Max(minPx, Math.Min(px, maxPx));
+        if (!held && Mode != Mode.Air) py = RestY();
+        if (!held && py < wa.Top - SpriteY * s) { py = wa.Top - SpriteY * s; if (vy > 0) vy = 0; }
 
         Render();
         if (Bubble.Visible) Bubble.Follow(SpriteRect);
@@ -437,14 +473,6 @@ public sealed class PetForm : Form
                     if (m > 2.3) o.Add(new Layer(Sprites.Heart, SpriteX + 18, 0 - (m - 2.3) * 4));
                 }
                 return o;
-            }
-            case Mode.Climb:
-            {
-                bool moving = py > climbTop;
-                var b = moving && (int)(t * 6) % 2 == 0 ? Sprites.DinoWalk : (moving ? Sprites.Dino : Sprites.DinoHappy);
-                var g = Sprites.Dressed(b, StageLevel).RotatedCCW();
-                o.Add(new Layer(g, SpriteX, SpriteY, !climbRight));
-                break;
             }
             default:
                 o.Add(new Layer(Sprites.Dressed(DinoFrame(), StageLevel), SpriteX, SpriteY + Bob(), !facingRight));

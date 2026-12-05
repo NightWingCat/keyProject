@@ -423,8 +423,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let rm = item("창 위로 놀러 가기", #selector(menuRoam)); rm.state = s.roam ? .on : .off
         m.addItem(snd)
         m.addItem(rm)
+        let move = NSMenuItem(title: "이동 규칙", action: nil, keyEquivalent: "")
+        let msub = NSMenu()
+        for (i, label) in ["바닥 (Dock 위·창 위를 걸어요)", "전체 (바탕화면 어디든 걸어요)"].enumerated() {
+            let it = item(label, #selector(menuMoveRule(_:)))
+            it.tag = i
+            it.state = (s.moveRule == "desktop") == (i == 1) ? .on : .off
+            msub.addItem(it)
+        }
+        move.submenu = msub
+        m.addItem(move)
         m.addItem(.separator())
-        let mode = item(s.kidMode ? "👨‍👩‍👧 보호자 모드 켜기 (맥 제어)…" : "🧒 어린이 모드로 돌아가기", #selector(menuMode))
+        let mode = item(s.kidMode ? "🖥️ 컴퓨터 조작 켜기 (보호자 확인)…" : "✅ 컴퓨터 조작 켜짐 — 끄기", #selector(menuMode))
         m.addItem(mode)
         m.addItem(item("이름 바꾸기…", #selector(menuRename)))
         m.addItem(item("알부터 다시 시작…", #selector(menuReset)))
@@ -455,20 +465,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Speaker.speak("안녕! 나는 \(store.state.name)야.")
     }
     @objc func menuQuit() { NSApp.terminate(nil) }
+    @objc func menuMoveRule(_ sender: NSMenuItem) {
+        let rule = sender.tag == 1 ? "desktop" : "floor"
+        guard store.state.moveRule != rule else { return }
+        store.state.moveRule = rule
+        pet.moveRuleChanged()
+        pet.say(rule == "desktop" ? "이제 바탕화면 어디든 놀러 갈래! 🦖" : "바닥에서 놀게!", duration: 2.5, speak: false)
+    }
 
     /// Kid mode = chat only. Parent mode (behind a simple parent gate) lets the dinosaur run commands, with approval cards.
     @objc func menuMode() {
         if !store.state.kidMode {
             store.state.kidMode = true
             brain.reset()
-            chat.append(role: .system, "어린이 모드로 바뀌었어. 이제 대화만 할게.")
+            chat.append(role: .system, "컴퓨터 조작을 껐어요. 이제 대화만 할게요.")
             return
         }
         NSApp.activate(ignoringOtherApps: true)
         let a = Int.random(in: 12...19), b = Int.random(in: 3...9)
         let alert = NSAlert()
         alert.messageText = "보호자 확인"
-        alert.informativeText = "보호자 모드에서는 공룡이 터미널 명령과 앱 조작을 할 수 있어요 (실행 전마다 허용 여부를 물어봐요).\n\n\(a) × \(b) = ?"
+        alert.informativeText = "컴퓨터 조작을 켜면 공룡이 터미널 명령과 앱 조작을 할 수 있어요 (실행 전마다 허용 여부를 물어봐요).\n\n\(a) × \(b) = ?"
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 120, height: 24))
         alert.accessoryView = field
         alert.addButton(withTitle: "확인")
@@ -481,7 +498,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         store.state.kidMode = false
         brain.reset()
-        chat.append(role: .system, "보호자 모드: 맥 제어가 켜졌어요. 실행 전마다 허용 카드가 떠요.")
+        chat.append(role: .system, "이제 컴퓨터 조작을 도와줄 수 있어요. 실행하기 전에 매번 물어볼게요.")
     }
 
     @objc func menuRename() {
