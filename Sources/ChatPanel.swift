@@ -53,6 +53,10 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
     /// When set, the approval card is a 3-way choice (0 = apply, 1 = cancel, 2 = again) instead of a tool approval.
     private var choiceMode = false
     var onChoice: ((Int) -> Void)?
+    private let statusLabel = NSTextField(labelWithString: "")
+    private var statusText: String?
+    private var statusTimer: Timer?
+    private var statusDots = 0
     var onDropImage: ((Data) -> Void)?
 
     var isOpen: Bool { panel.isVisible }
@@ -97,7 +101,7 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
         close.frame = NSRect(x: W - 52, y: H - 40, width: 40, height: 26)
         bg.addSubview(close)
 
-        scroll.frame = NSRect(x: 12, y: 90, width: W - 24, height: H - 140)
+        scroll.frame = NSRect(x: 12, y: 108, width: W - 24, height: H - 158)
         scroll.hasVerticalScroller = true
         scroll.drawsBackground = false
         scroll.borderType = .noBorder
@@ -139,6 +143,14 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
         sendButton = FlatButton("보내기", target: self, action: #selector(sendTapped), accent: hexColor(0x3F8F35))
         sendButton.frame = NSRect(x: W - 78, y: 16, width: 66, height: 30)
         bg.addSubview(sendButton)
+
+        // one-line status ("🦖 디노 작업 중… · 살펴보는 중") — tool steps never go into the transcript
+        statusLabel.frame = NSRect(x: 16, y: 86, width: W - 32, height: 18)
+        statusLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        statusLabel.textColor = hexColor(0xC8E6A0)
+        statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.isHidden = true
+        bg.addSubview(statusLabel)
 
         // approval card (overlays the bottom of the transcript)
         approval.frame = NSRect(x: 12, y: 86, width: W - 24, height: 120)
@@ -221,6 +233,27 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
 
     func clearTranscript() { textView.string = "" }
 
+    /// Shows (or with nil hides) the one-line status above the input, with animated dots.
+    /// `details` (this turn's steps) appear as a tooltip.
+    func setStatus(_ text: String?, details: String? = nil) {
+        statusText = text
+        statusLabel.toolTip = details
+        guard text != nil else { statusTimer?.invalidate(); statusTimer = nil; statusLabel.isHidden = true; return }
+        statusLabel.isHidden = false
+        renderStatus()
+        if statusTimer == nil {
+            statusTimer = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: true) { [weak self] _ in
+                guard let self else { return }
+                self.statusDots = (self.statusDots + 1) % 4
+                self.renderStatus()
+            }
+        }
+    }
+    private func renderStatus() {
+        guard let t = statusText else { return }
+        statusLabel.stringValue = "🦖 디노 작업 중" + String(repeating: ".", count: statusDots + 1) + " · " + t
+    }
+
     func setBusy(_ busy: Bool) {
         sendButton.setTitleText(busy ? "중지" : "보내기")
         sendButton.setAccent(busy ? hexColor(0x9B2F3A) : hexColor(0x3F8F35))
@@ -231,8 +264,8 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
     func showApproval(tool: String, summary: String) {
         choiceMode = false
         allowButton.setTitleText("허용"); denyButton.setTitleText("거부")
-        approvalLabel.stringValue = "\(tool) 실행해도 될까?\n\(summary)"
-        alwaysButton.setTitleText("이 대화에서 \(tool) 항상 허용")
+        approvalLabel.stringValue = "\(ChatPanel.friendly(tool)) 해도 될까?\n자세히: \(summary)"
+        alwaysButton.setTitleText("이 대화에서 항상 허용")
         approval.isHidden = false
     }
 
@@ -311,5 +344,28 @@ final class DropEffectView: NSVisualEffectView {
         guard let img = image(from: sender), let data = Designer.pngData(img) else { return false }
         onImage?(data)
         return true
+    }
+}
+
+
+extension ChatPanel {
+    /// Tool name → friendly words (no commands, paths or coordinates).
+    static func friendly(_ tool: String) -> String {
+        switch tool {
+        case "Read", "Glob", "Grep", "LS": return "살펴보기"
+        case "Bash", "PowerShell": return "컴퓨터에서 하기"
+        case "Write", "Edit", "MultiEdit", "NotebookEdit": return "적기"
+        case "WebFetch", "WebSearch": return "찾아보기"
+        default: return "작업하기"
+        }
+    }
+    static func friendlyDoing(_ tool: String) -> String {
+        switch tool {
+        case "Read", "Glob", "Grep", "LS": return "살펴보는 중"
+        case "Bash", "PowerShell": return "컴퓨터에서 하는 중"
+        case "Write", "Edit", "MultiEdit", "NotebookEdit": return "적는 중"
+        case "WebFetch", "WebSearch": return "찾아보는 중"
+        default: return "작업 중"
+        }
     }
 }

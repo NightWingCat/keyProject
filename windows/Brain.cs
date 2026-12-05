@@ -15,6 +15,8 @@ public sealed class Brain
     public sealed record Tool(string Name, string Summary) : Event;
     public sealed record ToolError(string Message) : Event;
     public sealed record Permission(string RequestId, string ToolName, JsonNode Input, string Summary) : Event;
+    /// Already allowed for this conversation, but it presses keys / clicks: run it when the user is idle.
+    public sealed record Queued(string RequestId, string ToolName, JsonNode Input, string Summary) : Event;
     public sealed record Done(bool IsError, string Message) : Event;
     public sealed record Failed(string Message) : Event;
 
@@ -196,6 +198,11 @@ public sealed class Brain
         - 창 정리·키 입력: PowerShell + WScript.Shell(AppActivate, SendKeys) 또는 Win32 API.
         - 화면 보기: PowerShell의 System.Windows.Forms + System.Drawing으로 전체 화면을 %TEMP%\dino_screen.png 로 저장한 뒤 Read 도구로 읽어.
 
+        사용자 입력과 겹치지 않게:
+        - 앱을 다룰 땐 앱에 직접 명령하는 방법(Start-Process, UI Automation, COM, 창 제목으로 대상 지정)을 먼저 쓰고, SendKeys·mouse_event 같은 키 입력·클릭 흉내는 마지막 수단으로만 써.
+        - 키 입력·클릭을 흉내 낼 땐 같은 스크립트 안에서 대상 창을 앞으로 가져오고(AppActivate 등), 맨 앞 창(GetForegroundWindow 제목)이 대상인지 확인한 뒤에만 보내. 다르면 보내지 말고 실패로 끝내.
+        - 키 입력·클릭 작업은 사용자가 키보드·마우스를 쓰는 동안 앱이 잠깐 미뤘다가 조용해지면 실행해. 조금 늦어도 정상이야.
+
         읽기 전용이 아닌 모든 도구 실행은 사용자에게 허용/거부 카드로 보여져. 도구를 쓰기 전에 무엇을 하려는지 한 줄로 먼저 말해.
         파일 삭제, 메시지·메일 전송, 결제, 설정 초기화처럼 되돌리기 어려운 일은 사용자가 분명히 요청했을 때만 해.
         """;
@@ -359,7 +366,8 @@ public sealed class Brain
                 string rid = (string)o["request_id"];
                 string tool = (string)req["tool_name"] ?? "?";
                 var input = req["input"] ?? new JsonObject();
-                if (SessionAllowed.Contains(tool)) Respond(rid, true, input);
+                if (SessionAllowed.Contains(tool) && ActionQueue.NeedsQuiet(tool, input)) Emit(new Queued(rid, tool, input, Summary(input)));
+                else if (SessionAllowed.Contains(tool)) Respond(rid, true, input);
                 else Emit(new Permission(rid, tool, input, Summary(input)));
                 break;
 

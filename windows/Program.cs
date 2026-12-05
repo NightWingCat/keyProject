@@ -35,6 +35,21 @@ static class SelfTest
         Check("stage 3", Companion.StageFor(999).Level == 3);
         Check("dino sprite 24x24", Sprites.Dino.W == 24 && Sprites.Dino.H == 24);
         Check("dressed stage 3 has crown", Sprites.Dressed(Sprites.Dino, 3)[13, 0] == 'y');
+        // action queue: waits while the user types, runs when quiet, cancels
+        double idle = 0.2;
+        var q = new ActionQueue { IdleSeconds = () => idle };
+        q.Add(new ActionQueue.Item("1", "Bash", null, "")); q.Add(new ActionQueue.Item("2", "Bash", null, ""));
+        Check("queue waits while user is typing", q.Next() == null && q.Waiting);
+        idle = 2;
+        Check("queue runs in order when quiet", q.Next()?.Id == "1" && q.Count == 1);
+        idle = 0.1;
+        Check("queue pauses again on new input", q.Next() == null);
+        Check("queue cancel drops all", q.CancelAll().Count == 1 && q.Count == 0);
+        System.Text.Json.Nodes.JsonObject Cmd(string c) => new() { ["command"] = c };
+        Check("keystroke needs quiet", ActionQueue.NeedsQuiet("Bash", Cmd("osascript -e 'tell application \"System Events\" to keystroke \"a\"'")));
+        Check("plain command runs right away", !ActionQueue.NeedsQuiet("Bash", Cmd("ls ~/Desktop")));
+        Check("windows sendkeys needs quiet", ActionQueue.NeedsQuiet("Bash", Cmd("powershell -c \"$w.SendKeys('a')\"")));
+
         // custom look: grid validation and save/load
         var good = Enumerable.Repeat(new string('.', 24), 10).Concat(Enumerable.Repeat("...oooooooooooooooooo...", 14)).ToList();
         System.Text.Json.Nodes.JsonObject Obj(IEnumerable<string> rows) => new()

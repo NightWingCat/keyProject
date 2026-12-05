@@ -13,6 +13,10 @@ public sealed class App : ApplicationContext
     readonly NotifyIcon tray = new();
     readonly System.Windows.Forms.Timer careTimer = new() { Interval = 60_000 };
     (string id, string tool, JsonNode input)? pending;
+    readonly ActionQueue actions = new();
+    readonly System.Windows.Forms.Timer actionTimer = new() { Interval = 250 };
+    bool announcedWait;
+    readonly List<string> turnSteps = new();
     bool askingName;
     DateTime lastHungryNudge = DateTime.Now;
     string bedtimeNudgedDay = "";
@@ -36,9 +40,10 @@ public sealed class App : ApplicationContext
         pet.Start();
 
         chat.OnSend = Send;
-        chat.OnStop = () => { brain.Interrupt(); Speaker.Stop(); };
+        chat.OnStop = () => { CancelQueued(null); brain.Interrupt(); Speaker.Stop(); };
         chat.OnNewChat = () =>
         {
+            CancelQueued(null);
             brain.Reset();
             chat.SetBusy(false);
             pet.Emote = Emote.None;
@@ -69,6 +74,8 @@ public sealed class App : ApplicationContext
         if (store.State.Hatched) WelcomeBack();
         careTimer.Tick += (_, _) => CareCheck();
         careTimer.Start();
+        actionTimer.Tick += (_, _) => RunQueuedActions();
+        actionTimer.Start();
     }
 
     protected override void ExitThreadCore()
@@ -215,6 +222,7 @@ public sealed class App : ApplicationContext
         if (Designer.IsRequest(text)) { StartDesign(text, null); return; }
         Grew(Companion.AddBond(Companion.Reason.Chat));
         pet.Emote = Emote.Think;
+        chat.SetStatus("생각하는 중");
         chat.SetBusy(true);
         Speaker.Stop();
         brain.Send(text);
@@ -247,10 +255,14 @@ public sealed class App : ApplicationContext
                 if (!chat.IsOpen) pet.Say(t.Value.Length > 140 ? t.Value[..140] : t.Value, 6, speak: false);
                 break;
             case Brain.Tool tool:
-                chat.Append(ChatForm.Role.Tool, $"{tool.Name}: {Trunc(tool.Summary, 200)}");
+                turnSteps.Add($"{ActionQueue.Friendly(tool.Name)}: {Trunc(tool.Summary, 120)}");
+                chat.SetStatus(ActionQueue.FriendlyDoing(tool.Name), string.Join("\n", turnSteps.TakeLast(12)));
                 break;
             case Brain.ToolError err:
-                chat.Append(ChatForm.Role.Error, err.Message);
+                turnSteps.Add("⚠️ " + Trunc(err.Message, 120));
+                break;
+            case Brain.Queued q:
+                Enqueue(new ActionQueue.Item(q.RequestId, q.ToolName, q.Input, q.Summary));
                 break;
             case Brain.Permission p:
                 pending = (p.RequestId, p.ToolName, p.Input);
@@ -260,6 +272,8 @@ public sealed class App : ApplicationContext
                 chat.ShowApproval(p.ToolName, Trunc(p.Summary, 400));
                 break;
             case Brain.Done d:
+                CancelQueued(null);
+                chat.SetStatus(null); turnSteps.Clear();
                 chat.SetBusy(false);
                 chat.HideApproval();
                 pending = null;
@@ -268,6 +282,8 @@ public sealed class App : ApplicationContext
                 PetForm.After(2500, () => { if (pet.Emote == Emote.Heart) pet.Emote = Emote.None; });
                 break;
             case Brain.Failed f:
+                CancelQueued(null);
+                chat.SetStatus(null); turnSteps.Clear();
                 chat.SetBusy(false);
                 chat.HideApproval();
                 pending = null;
@@ -287,9 +303,59 @@ public sealed class App : ApplicationContext
         pending = null;
         chat.HideApproval();
         if (always) brain.SessionAllowed.Add(tool);
+        if (allow && ActionQueue.NeedsQuiet(tool, input))
+        {
+            Enqueue(new ActionQueue.Item(id, tool, input, Brain.Summary(input)));
+            chat.Append(ChatForm.Role.System, $"✅ 허용함: {ActionQueue.Friendly(tool)} (키보드·마우스를 안 쓸 때 할게)");
+            return;
+        }
         brain.Respond(id, allow, input);
         pet.Emote = Emote.Think;
-        chat.Append(ChatForm.Role.System, allow ? "→ 허용했어" + (always ? $" (이 대화 동안 {tool} 항상 허용)" : "") : "→ 거부했어");
+        chat.Append(ChatForm.Role.System, allow ? $"✅ 허용함: {ActionQueue.Friendly(tool)}" + (always ? " (이 대화 동안 항상)" : "") : $"❌ 거부함: {ActionQueue.Friendly(tool)}");
+    }
+
+    // MARK: Waiting for a quiet moment (computer use)
+
+    void Enqueue(ActionQueue.Item item)
+    {
+        actions.Add(item);
+        announcedWait = false;
+        RunQueuedActions();
+    }
+
+    /// Every 0.25 s: Esc cancels everything; otherwise run the next step once the user is idle.
+    void RunQueuedActions()
+    {
+        if (actions.Count == 0) return;
+        if (ActionQueue.EscapePressed()) { CancelQueued("Esc를 눌러서 예약된 작업을 모두 취소했어."); return; }
+        if (actions.Next() is ActionQueue.Item item)
+        {
+            announcedWait = false;
+            pet.Emote = Emote.Think;
+            chat.SetStatus(ActionQueue.FriendlyDoing(item.Tool));
+            brain.Respond(item.Id, true, item.Input);
+            return;
+        }
+        if (actions.Waiting && !announcedWait)
+        {
+            announcedWait = true;
+            pet.Emote = Emote.Think;
+            string msg = $"다 쓰면 내가 할게! ({actions.Count}개 대기 중)";
+            chat.SetStatus(msg + " · Esc로 모두 취소");
+            if (!chat.IsOpen) pet.Say(msg, 3, speak: false);
+        }
+    }
+
+    void CancelQueued(string reason)
+    {
+        var dropped = actions.CancelAll();
+        foreach (var item in dropped) brain.Respond(item.Id, false, item.Input);
+        announcedWait = false;
+        if (reason != null && dropped.Count > 0)
+        {
+            chat.Append(ChatForm.Role.System, reason);
+            pet.Say("알겠어, 안 할게!", 2.5, speak: false);
+        }
     }
 
     // MARK: Custom look (drawn by the AI)
@@ -407,6 +473,7 @@ public sealed class App : ApplicationContext
         if (s.Hatched)
             m.Items.Add(new ToolStripMenuItem($"   함께한 지 {store.AgeDays + 1}일째" + (s.FriendName != null ? $" · 친구 {s.FriendName}" : "")) { Enabled = false });
         m.Items.Add(new ToolStripSeparator());
+        if (actions.Count > 0) m.Items.Add(Item($"⏳ 예약된 작업 {actions.Count}개 · 모두 취소", () => CancelQueued("예약된 작업을 모두 취소했어.")));
         m.Items.Add(Item("이야기하기", OpenChat));
         m.Items.Add(Item("🍎 밥 주기", Feed));
         m.Items.Add(Item("여기로 와!", pet.ComeHere));

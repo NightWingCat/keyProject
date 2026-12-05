@@ -14,6 +14,10 @@ public sealed class ChatForm : Form
     public Action<int> OnChoice;              // 0 = apply, 1 = cancel, 2 = again
     public Action<byte[]> OnImage;            // an image dropped or pasted for "외형 바꾸기"
     bool choiceMode;
+    readonly Label status = new();
+    readonly System.Windows.Forms.Timer statusTimer = new() { Interval = 450 };
+    readonly ToolTip statusTip = new();
+    string statusText; int statusDots;
     Button allowBtn, alwaysBtn, denyBtn;
 
     public static readonly string[] Chips = { "📖 이야기", "❓ 퀴즈", "🔤 끝말잇기", "🍎 밥 주기" };
@@ -88,6 +92,18 @@ public sealed class ChatForm : Form
         approval.Controls.Add(approvalLabel);
         approval.Controls.Add(approveRow);
         Controls.Add(approval);
+
+        // one-line status ("🦖 디노 작업 중… · 살펴보는 중") — tool steps never go into the transcript
+        status.Dock = DockStyle.Bottom;
+        status.Height = 22;
+        status.Padding = new Padding(12, 2, 8, 0);
+        status.ForeColor = Color.FromArgb(0xC8, 0xE6, 0xA0);
+        status.BackColor = Bg;
+        status.Font = new Font("Malgun Gothic", 9.5f, FontStyle.Bold);
+        status.AutoEllipsis = true;
+        status.Visible = false;
+        statusTimer.Tick += (_, _) => { statusDots = (statusDots + 1) % 4; RenderStatus(); };
+        Controls.Add(status);
 
         // chips (bottom)
         var chips = new TableLayoutPanel { Dock = DockStyle.Bottom, Height = 40, ColumnCount = 4, Padding = new Padding(8, 4, 8, 2), BackColor = Bg };
@@ -271,10 +287,27 @@ public sealed class ChatForm : Form
     public void ShowApproval(string tool, string summary)
     {
         choiceMode = false;
-        allowBtn.Text = "허용"; alwaysBtn.Text = "이 대화에서 항상"; denyBtn.Text = "거부";
-        approvalLabel.Text = $"공룡이 이걸 해도 될까요?\n[{tool}] {summary}";
+        allowBtn.Text = "허용"; alwaysBtn.Text = "이 대화에서 항상 허용"; denyBtn.Text = "거부";
+        approvalLabel.Text = $"{ActionQueue.Friendly(tool)} 해도 될까?\n자세히: {summary}";
         approval.Visible = true;
     }
 
     public void HideApproval() { approval.Visible = false; choiceMode = false; }
+
+    /// Shows (or with null hides) the one-line status above the chips, with animated dots.
+    /// `details` (this turn's steps) appear as a tooltip.
+    public void SetStatus(string text, string details = null)
+    {
+        statusText = text;
+        statusTip.SetToolTip(status, details ?? "");
+        if (text == null) { statusTimer.Stop(); status.Visible = false; return; }
+        status.Visible = true;
+        RenderStatus();
+        if (!statusTimer.Enabled) statusTimer.Start();
+    }
+
+    void RenderStatus()
+    {
+        if (statusText != null) status.Text = "🦖 디노 작업 중" + new string('.', statusDots + 1) + " · " + statusText;
+    }
 }

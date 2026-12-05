@@ -9,6 +9,8 @@ final class Brain {
         case tool(name: String, summary: String)
         case toolError(String)
         case permission(requestId: String, tool: String, input: [String: Any], summary: String)
+        /// Already allowed for this conversation, but it presses keys / clicks: run it when the user is idle.
+        case queued(requestId: String, tool: String, input: [String: Any], summary: String)
         case done(isError: Bool, message: String?)
         case failed(String)
     }
@@ -131,6 +133,11 @@ final class Brain {
         - GUI: `osascript` (AppleScript/JXA)로 앱 열기·닫기, 창 정리, System Events 키 입력/클릭, Finder·Safari·Chrome·음악 제어, 알림(display notification) 등. `open` 명령으로 앱/파일/URL 열기.
         - 화면 보기: `screencapture -x /tmp/dino_screen.png` 후 Read 도구로 이미지를 읽어 화면을 이해할 수 있어.
         GUI 제어나 화면 캡처가 권한 문제로 실패하면, 시스템 설정 > 개인정보 보호 및 보안 > 손쉬운 사용 / 화면 및 시스템 오디오 녹음에서 DinoPet을 허용해 달라고 안내해.
+
+        사용자 입력과 겹치지 않게:
+        - 앱을 다룰 땐 앱에 직접 명령하는 방법(AppleScript 앱 명령 `tell application "음악" to play`, `open`, 앱의 스크립트 사전)을 먼저 쓰고, System Events keystroke/click 같은 키 입력·클릭 흉내는 마지막 수단으로만 써.
+        - 키 입력·클릭을 흉내 낼 땐 같은 스크립트 안에서 대상 앱을 activate 하고, 맨 앞 앱(frontmost)이 대상인지 확인한 뒤에만 보내. 다르면 보내지 말고 실패로 끝내.
+        - 키 입력·클릭 작업은 사용자가 키보드·마우스를 쓰는 동안 앱이 잠깐 미뤘다가 조용해지면 실행해. 조금 늦어도 정상이야.
 
         읽기 전용이 아닌 모든 도구 실행은 사용자에게 허용/거부 카드로 보여져. 도구를 쓰기 전에 무엇을 하려는지 한 줄로 먼저 말해.
         파일 삭제, 메시지·메일 전송, 결제, 설정 초기화처럼 되돌리기 어려운 일은 사용자가 분명히 요청했을 때만 해.
@@ -261,7 +268,9 @@ final class Brain {
                   req["subtype"] as? String == "can_use_tool" else { return }
             let tool = req["tool_name"] as? String ?? "?"
             let input = req["input"] as? [String: Any] ?? [:]
-            if sessionAllowed.contains(tool) {
+            if sessionAllowed.contains(tool) && ActionQueue.needsQuiet(tool: tool, input: input) {
+                onEvent?(.queued(requestId: rid, tool: tool, input: input, summary: Brain.summary(tool: tool, input: input)))
+            } else if sessionAllowed.contains(tool) {
                 respond(requestId: rid, allow: true, input: input)
             } else {
                 onEvent?(.permission(requestId: rid, tool: tool, input: input, summary: Brain.summary(tool: tool, input: input)))

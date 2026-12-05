@@ -50,6 +50,20 @@ if cli.contains("--selftest") {
     check("stage 3", Companion.stage(for: 999).level == 3)
     let old = try! JSONDecoder.iso.decode(PetState.self, from: Data(#"{"hatched":true,"name":"디노","scale":4,"sound":true,"bornAt":"2026-12-02T14:51:07Z"}"#.utf8))
     check("old state decodes, keeps hatched", old.hatched && old.kidMode && old.bond == 0 && old.bornAt != nil)
+    // action queue: waits while the user types, runs when quiet, cancels
+    var idle = 0.2
+    let q = ActionQueue(); q.idleSeconds = { idle }
+    q.add(.init(id: "1", tool: "Bash", input: [:], summary: "")); q.add(.init(id: "2", tool: "Bash", input: [:], summary: ""))
+    check("queue waits while user is typing", q.next() == nil && q.waiting)
+    idle = 2
+    check("queue runs in order when quiet", q.next()?.id == "1" && q.count == 1)
+    idle = 0.1
+    check("queue pauses again on new input", q.next() == nil)
+    check("queue cancel drops all", q.cancelAll().count == 1 && q.count == 0)
+    check("keystroke needs quiet", ActionQueue.needsQuiet(tool: "Bash", input: ["command": "osascript -e 'tell application \"System Events\" to keystroke \"a\"'"]))
+    check("plain command runs right away", !ActionQueue.needsQuiet(tool: "Bash", input: ["command": "ls ~/Desktop"]))
+    check("windows sendkeys needs quiet", ActionQueue.needsQuiet(tool: "Bash", input: ["command": "powershell -c \"$w.SendKeys('a')\""]))
+
     // custom look: grid validation and save/load
     let good = Array(repeating: String(repeating: ".", count: 24), count: 10) + Array(repeating: "...oooooooooooooooooo...", count: 14)
     check("grid ok", Designer.validate(["name": "네모", "base": good]) != nil)
@@ -101,6 +115,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let brain = Brain()
     var statusItem: NSStatusItem!
     private var pendingPermission: (id: String, tool: String, input: [String: Any])?
+    let actions = ActionQueue()
+    private var turnSteps: [String] = []
+    private var actionTimer: Timer?
+    private var announcedWait = false
     private var askingName = false
     private var careTimer: Timer?
     private var lastHungryNudge = Date()
@@ -128,8 +146,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pet.start()
 
         chat.onSend = { [weak self] text in self?.send(text) }
-        chat.onStop = { [weak self] in self?.brain.interrupt(); Speaker.stop() }
+        chat.onStop = { [weak self] in self?.cancelQueued(reason: nil); self?.brain.interrupt(); Speaker.stop() }
         chat.onNewChat = { [weak self] in
+            self?.cancelQueued(reason: nil)
             self?.brain.reset()
             self?.chat.setBusy(false)
             self?.pet.emote = .none
@@ -154,6 +173,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if store.state.hatched { welcomeBack() }
         runDemoScript()
         careTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in self?.careCheck() }
+        actionTimer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.runQueuedActions() }
     }
 
     func applicationWillTerminate(_ note: Notification) { brain.shutdown(); Speaker.stop() }
@@ -332,6 +352,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if Designer.isRequest(text) { startDesign(description: text, image: nil); return }
         grew(Companion.addBond(.chat))
         pet.emote = .think
+        chat.setStatus("생각하는 중")
         chat.setBusy(true)
         Speaker.stop()
         brain.send(text)
@@ -358,16 +379,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             Speaker.speak(t)
             if !chat.isOpen { pet.say(String(t.prefix(140)), duration: 6, speak: false) }
         case .tool(let name, let summary):
-            chat.append(role: .tool, "\(name): \(summary.prefix(200))")
+            turnSteps.append("\(ChatPanel.friendly(name)): \(summary.prefix(120))")
+            chat.setStatus(ChatPanel.friendlyDoing(name), details: turnSteps.suffix(12).joined(separator: "\n"))
         case .toolError(let msg):
-            chat.append(role: .error, msg)
+            turnSteps.append("⚠️ \(msg.prefix(120))")
         case .permission(let id, let tool, let input, let summary):
             pendingPermission = (id, tool, input)
             pet.emote = .bang
             Sound.play("Ping")
             if !chat.isOpen { openChat() }
             chat.showApproval(tool: tool, summary: String(summary.prefix(400)))
+        case .queued(let id, let tool, let input, let summary):
+            enqueue(.init(id: id, tool: tool, input: input, summary: summary))
         case .done(let isError, let message):
+            cancelQueued(reason: nil)
+            chat.setStatus(nil); turnSteps.removeAll()
             chat.setBusy(false)
             chat.hideApproval()
             pendingPermission = nil
@@ -377,6 +403,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 if self?.pet.emote == .heart { self?.pet.emote = .none }
             }
         case .failed(let msg):
+            cancelQueued(reason: nil)
+            chat.setStatus(nil); turnSteps.removeAll()
             chat.setBusy(false)
             chat.hideApproval()
             pendingPermission = nil
@@ -390,10 +418,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let p = pendingPermission else { return }
         pendingPermission = nil
         if always { brain.sessionAllowed.insert(p.tool) }
+        if allow && ActionQueue.needsQuiet(tool: p.tool, input: p.input) {
+            enqueue(.init(id: p.id, tool: p.tool, input: p.input, summary: Brain.summary(tool: p.tool, input: p.input)))
+            chat.append(role: .system, "✅ 허용함: \(ChatPanel.friendly(p.tool)) (키보드·마우스를 안 쓸 때 할게)")
+            return
+        }
         brain.respond(requestId: p.id, allow: allow, input: p.input)
         pet.emote = .think
-        chat.append(role: .system, allow ? "→ 허용했어" + (always ? " (이 대화 동안 \(p.tool) 항상 허용)" : "") : "→ 거부했어")
+        chat.append(role: .system, allow ? "✅ 허용함: \(ChatPanel.friendly(p.tool))" + (always ? " (이 대화 동안 항상)" : "") : "❌ 거부함: \(ChatPanel.friendly(p.tool))")
     }
+
+    // MARK: Waiting for a quiet moment (computer use)
+
+    private func enqueue(_ item: ActionQueue.Item) {
+        actions.add(item)
+        announcedWait = false
+        runQueuedActions()
+    }
+
+    /// Every 0.25 s: Esc cancels everything; otherwise run the next step once the user is idle.
+    private func runQueuedActions() {
+        guard actions.count > 0 else { return }
+        if ActionQueue.escapePressed() { cancelQueued(reason: "Esc를 눌러서 예약된 작업을 모두 취소했어."); return }
+        if let item = actions.next() {
+            announcedWait = false
+            chat.setStatus(ChatPanel.friendlyDoing(item.tool))
+            pet.emote = .think
+            brain.respond(requestId: item.id, allow: true, input: item.input)
+            return
+        }
+        if actions.waiting && !announcedWait {
+            announcedWait = true
+            pet.emote = .think
+            let msg = "다 쓰면 내가 할게! (\(actions.count)개 대기 중)"
+            chat.setStatus(msg + " · Esc로 모두 취소")
+            if !chat.isOpen { pet.say(msg, duration: 3, speak: false) }
+        }
+    }
+
+    private func cancelQueued(reason: String?) {
+        let dropped = actions.cancelAll()
+        for item in dropped {
+            brain.respond(requestId: item.id, allow: false, input: item.input)
+        }
+        announcedWait = false
+        if let reason, !dropped.isEmpty {
+            chat.append(role: .system, reason)
+            pet.say("알겠어, 안 할게!", duration: 2.5, speak: false)
+        }
+    }
+
+    @objc func menuCancelQueued() { cancelQueued(reason: "예약된 작업을 모두 취소했어.") }
 
     // MARK: Custom look (drawn by the AI)
 
@@ -513,6 +588,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             m.addItem(sub)
         }
         m.addItem(.separator())
+        if actions.count > 0 { m.addItem(item("⏳ 예약된 작업 \(actions.count)개 · 모두 취소", #selector(menuCancelQueued))) }
         m.addItem(item("이야기하기", #selector(menuChat)))
         m.addItem(item("🍎 밥 주기", #selector(menuFeed)))
         m.addItem(item("여기로 와!", #selector(menuCome)))
