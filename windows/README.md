@@ -7,7 +7,9 @@
 `windows/dist/DinoPet.exe` 를 더블클릭하세요.
 
 - **.NET 데스크톱 런타임 8 이상**이 필요해요 (8, 9, 10, 11 아무거나 — 더 새 버전으로 자동으로 맞춰 실행돼요). 없으면 실행할 때 Windows가 설치 링크를 띄워 줘요.
-- 대화 기능에는 **Claude Code**가 필요해요. PowerShell에서 `irm https://claude.ai/install.ps1 | iex` 로 설치하고 `claude` 를 한 번 실행해 로그인하세요.
+- 대화 기능에는 **Claude Code**와 Claude 계정이 필요해요. 연결이 안 돼 있으면 디노가 먼저 알려 주고, 대화창 카드에서 [자동으로 설치하기]/[로그인하기]/[다시 확인]/[나중에]를 고를 수 있어요. 연결되면 디노가 알려 주고 기다리던 말을 이어서 해요. 어린이 모드에서는 설치와 로그인 전에 보호자 확인을 해요. 언제든 오른쪽 클릭 → **🔌 AI 연결하기**
+  (직접 하려면 PowerShell에서 `irm https://claude.ai/install.ps1 | iex` 뒤 `claude auth login`)
+- 테스트: `DINOPET_NO_AI=1` 환경 변수를 주면 Claude Code가 없는 것처럼 동작해요
 - 작업 표시줄 오른쪽 아래 트레이에 🦖 아이콘이 생겨요. 메뉴는 트레이 아이콘이나 공룡을 **오른쪽 클릭**.
 - 상태 저장 위치: `%APPDATA%\DinoPet\state.json`
 

@@ -50,6 +50,18 @@ static class SelfTest
         Check("plain command runs right away", !ActionQueue.NeedsQuiet("Bash", Cmd("ls ~/Desktop")));
         Check("windows sendkeys needs quiet", ActionQueue.NeedsQuiet("Bash", Cmd("powershell -c \"$w.SendKeys('a')\"")));
 
+        // AI connection status
+        Check("ai: not found → missing", AIConnect.Classify(false, "", 0) == AIStatus.Missing);
+        Check("ai: loggedIn false → loggedOut", AIConnect.Classify(true, "{\"loggedIn\": false}", 1) == AIStatus.LoggedOut);
+        Check("ai: loggedIn true → ok", AIConnect.Classify(true, "noise\n{\"loggedIn\": true, \"authMethod\": \"x\"}", 0) == AIStatus.Ok);
+        Check("ai: old CLI without auth status → ok", AIConnect.Classify(true, "error: unknown command 'auth'", 1) == AIStatus.Ok);
+        Check("ai: API key counts as connected", AIConnect.Classify(true, "{\"loggedIn\": false}", 1, true) == AIStatus.Ok);
+        Check("ai: auth errors detected", AIConnect.IsAuthError("Invalid API key · Please run /login") && !AIConnect.IsAuthError("파일을 찾을 수 없어요"));
+        string prevNoAi = Environment.GetEnvironmentVariable("DINOPET_NO_AI");
+        Environment.SetEnvironmentVariable("DINOPET_NO_AI", "1");
+        Check("ai: DINOPET_NO_AI hides claude", Brain.FindClaude() == null && AIConnect.Disabled);
+        Environment.SetEnvironmentVariable("DINOPET_NO_AI", prevNoAi);
+
         // personality: clamps, caps, filters
         System.Text.Json.Nodes.JsonObject J(string json) => System.Text.Json.Nodes.JsonNode.Parse(json) as System.Text.Json.Nodes.JsonObject;
         var p0 = new PersonalityState();

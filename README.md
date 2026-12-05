@@ -38,7 +38,7 @@ DinoPet의 목표는 아이가 AI를 **무섭지 않은 파트너·친구**로 �
 
 ## 설치 & 실행
 
-필요한 것: macOS 13 이상, Xcode 또는 Command Line Tools(`xcode-select --install`), 그리고 대화 기능에는 [Claude Code](https://claude.com/claude-code) CLI(`claude`)에 로그인한 상태여야 해요.
+필요한 것: macOS 13 이상, Xcode 또는 Command Line Tools(`xcode-select --install`), 그리고 대화 기능에는 [Claude Code](https://claude.com/claude-code) CLI(`claude`)와 Claude 계정이 필요해요. 연결이 안 돼 있으면 디노가 먼저 알려 주고, 대화창 카드에서 [자동으로 설치하기]/[로그인하기]/[다시 확인]/[나중에]를 고를 수 있어요(어린이 모드는 보호자 확인 뒤에). 연결되면 기다리던 말을 이어서 해요. 언제든 메뉴 → **🔌 AI 연결하기**. 테스트할 때 `DINOPET_NO_AI=1`을 주면 Claude Code가 없는 것처럼 동작해요.
 
 ```bash
 git clone https://github.com/NightWingCat/keyProject.git

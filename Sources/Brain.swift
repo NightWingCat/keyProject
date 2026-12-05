@@ -81,6 +81,7 @@ final class Brain {
     // MARK: Process
 
     static func findClaude() -> String? {
+        if AIConnect.disabled { return nil }
         let home = NSHomeDirectory()
         let candidates = ["\(home)/.local/bin/claude", "/usr/local/bin/claude", "/opt/homebrew/bin/claude",
                           "\(home)/.claude/local/claude", "\(home)/.npm-global/bin/claude"]
@@ -158,7 +159,7 @@ final class Brain {
     private func start() throws {
         guard let claude = Brain.findClaude() else {
             throw NSError(domain: "DinoPet", code: 1, userInfo: [NSLocalizedDescriptionKey:
-                "Claude Code(claude)를 찾을 수 없어요. 터미널에서 `npm i -g @anthropic-ai/claude-code` 로 설치하고 `claude` 로 한 번 로그인해 주세요."])
+                "AI 친구(Claude Code)가 아직 연결되지 않았어요."])
         }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: claude)

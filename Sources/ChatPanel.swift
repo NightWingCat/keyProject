@@ -263,6 +263,7 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
 
     func showApproval(tool: String, summary: String) {
         choiceMode = false
+        approvalLabel.toolTip = nil
         allowButton.setTitleText("허용"); denyButton.setTitleText("거부")
         approvalLabel.stringValue = "\(ChatPanel.friendly(tool)) 해도 될까?\n자세히: \(summary)"
         alwaysButton.setTitleText("이 대화에서 항상 허용")
@@ -274,10 +275,24 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
     /// "이 모습으로 바꿀까?" [적용] [취소] [다시]
     func showChoice(_ text: String) {
         choiceMode = true
+        approvalLabel.toolTip = nil
         approvalLabel.stringValue = text
         allowButton.setTitleText("적용"); denyButton.setTitleText("취소"); alwaysButton.setTitleText("다시 그려 줘")
         approval.isHidden = false
     }
+
+    /// AI connection card: [primary] [나중에] [다시 확인]. `details` (commands, error text) only as a tooltip.
+    func showConnect(_ text: String, primary: String, details: String?) {
+        choiceMode = true
+        approvalLabel.stringValue = text + (details == nil ? "" : "\n(자세히 보기: 여기에 마우스를 올려 봐)")
+        approvalLabel.toolTip = details
+        allowButton.setTitleText(primary); denyButton.setTitleText("나중에"); alwaysButton.setTitleText("다시 확인")
+        approval.isHidden = false
+    }
+
+    // test hooks (DINOPET_DEMO)
+    var demoText: String { textView.string + (approval.isHidden ? "" : "\n[카드] " + approvalLabel.stringValue + " | " + allowButton.title + " / " + denyButton.title + " / " + alwaysButton.title) }
+    func demoChoose(_ i: Int) { [allowTapped, denyTapped, alwaysTapped][i]() }
 
     // MARK: Actions
 

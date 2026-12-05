@@ -184,9 +184,26 @@ public sealed class ChatForm : Form
     {
         choiceMode = true;
         approvalLabel.Text = text;
+        cardTip.SetToolTip(approvalLabel, "");
         allowBtn.Text = "적용"; alwaysBtn.Text = "다시 그려 줘"; denyBtn.Text = "취소";
         approval.Visible = true;
     }
+
+    readonly ToolTip cardTip = new();
+
+    /// AI connection card: [primary] [나중에] [다시 확인]. `details` (commands, error text) only as a tooltip.
+    public void ShowConnect(string text, string primary, string details)
+    {
+        choiceMode = true;
+        approvalLabel.Text = text + (details == null ? "" : "\n(자세히 보기: 여기에 마우스를 올려 봐)");
+        cardTip.SetToolTip(approvalLabel, details ?? "");
+        allowBtn.Text = primary; denyBtn.Text = "나중에"; alwaysBtn.Text = "다시 확인";
+        approval.Visible = true;
+    }
+
+    // test hooks (DINOPET_DEMO)
+    public string DemoText => log.Text + (approval.Visible ? "\n[카드] " + approvalLabel.Text + " | " + allowBtn.Text + " / " + denyBtn.Text + " / " + alwaysBtn.Text : "");
+    public void DemoChoose(int i) => (i == 0 ? allowBtn : i == 1 ? denyBtn : alwaysBtn).PerformClick();
 
     static void Style(Button b, string text, Color c)
     {
@@ -287,6 +304,7 @@ public sealed class ChatForm : Form
     public void ShowApproval(string tool, string summary)
     {
         choiceMode = false;
+        cardTip.SetToolTip(approvalLabel, "");
         allowBtn.Text = "허용"; alwaysBtn.Text = "이 대화에서 항상 허용"; denyBtn.Text = "거부";
         approvalLabel.Text = $"{ActionQueue.Friendly(tool)} 해도 될까?\n자세히: {summary}";
         approval.Visible = true;

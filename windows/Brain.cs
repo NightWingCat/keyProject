@@ -123,6 +123,7 @@ public sealed class Brain
     /// multi-line arguments are not mangled by cmd.exe.
     internal static (string exe, List<string> prefix)? FindClaude()
     {
+        if (AIConnect.Disabled) return null;
         string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
         string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
@@ -227,7 +228,7 @@ public sealed class Brain
     void Start()
     {
         var found = FindClaude() ?? throw new Exception(
-            "Claude Code(claude)를 찾을 수 없어요. PowerShell에서 `irm https://claude.ai/install.ps1 | iex` 로 설치하고 `claude` 로 한 번 로그인해 주세요.");
+            "AI 친구(Claude Code)가 아직 연결되지 않았어요.");
         var (exe, prefix) = found;
         bool viaCmd = exe.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase);
 

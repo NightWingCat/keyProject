@@ -19,6 +19,14 @@ public sealed class App : ApplicationContext
     readonly List<string> turnSteps = new();
     bool askingName, askingPersona, tuning;
     readonly List<string> recentLines = new();     // recent conversation, for personality tuning
+    // AI connection (first run)
+    AIStatus? aiStatus;
+    bool connectCard, checkingAI, installing, installFailed;
+    string installLog = "", lastSent;
+    readonly System.Windows.Forms.Timer connectPoll = new() { Interval = 4000 };
+    DateTime connectPollUntil;
+    Action pendingAI;                              // what to do once connected (e.g. send the waiting message)
+    SynchronizationContext Ui => SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
     DateTime lastHungryNudge = DateTime.Now;
     string bedtimeNudgedDay = "";
     static readonly Random Rng = new();
@@ -57,7 +65,11 @@ public sealed class App : ApplicationContext
         };
         chat.OnApproval = AnswerPermission;
         chat.OnChip = Chip;
-        chat.OnChoice = DesignChoice;
+        chat.OnChoice = i =>
+        {
+            if (connectCard) { connectCard = false; ConnectChoice(i); } else DesignChoice(i);
+        };
+        connectPoll.Tick += (_, _) => PollAI();
         chat.OnImage = png => StartDesign(null, png);
         Look.Refresh();
         brain.OnEvent = Handle;
@@ -77,6 +89,7 @@ public sealed class App : ApplicationContext
         tray.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) OpenChat(); };
 
         if (store.State.Hatched) WelcomeBack();
+        if (store.State.Hatched && store.State.FriendName != null) PetForm.After(2000, () => EnsureAI(true, null));
         careTimer.Tick += (_, _) => CareCheck();
         careTimer.Start();
         actionTimer.Tick += (_, _) => RunQueuedActions();
@@ -193,7 +206,13 @@ public sealed class App : ApplicationContext
                 DinoSays($"안녕! 나는 {store.State.Name}야. 알에서 막 나왔어! 너는 이름이 뭐야?");
             }
         }
-        else if (chat.IsEmpty)
+        else if (aiStatus != AIStatus.Ok && !connectCard) EnsureAI(true, GreetIfEmpty);
+        else GreetIfEmpty();
+    }
+
+    void GreetIfEmpty()
+    {
+        if (chat.IsEmpty && !connectCard)
         {
             DinoSays(store.State.KidMode
                 ? $"{Companion.Friend}! 오늘은 뭐 하고 놀까? 아래 버튼을 눌러도 좋아!"
@@ -222,8 +241,7 @@ public sealed class App : ApplicationContext
             PetForm.After(2000, () => { if (pet.Emote == Emote.Heart) pet.Emote = Emote.None; });
             DinoSays($"{name}! 멋진 이름이다! 이제 우리는 친구야 🦖 나랑 이야기하고, 퀴즈도 하고, 밥도 같이 먹자!");
             chat.RefreshHeader();
-            askingPersona = true;
-            PetForm.After(1200, () => DinoSays($"그런데 {name}는 어떤 친구가 좋아? 다정한 단짝, 장난꾸러기, 차분한 조언자, 열정 응원단, 호기심 탐험가 중에 골라 줘! (아무거나 괜찮으면 그냥 말 걸어 줘)"));
+            PetForm.After(1200, () => EnsureAI(true, () => AskPersona(name)));
             return;
         }
         if (askingPersona)
@@ -234,6 +252,8 @@ public sealed class App : ApplicationContext
             var hit = picks.FirstOrDefault(x => text.Contains(x.Item1));
             if (hit.Item2 != null) { SetPreset(hit.Item2); return; }
         }
+        if (aiStatus != AIStatus.Ok) { EnsureAI(true, () => Send(text)); return; }   // hold the message until the AI is connected
+        lastSent = text;
         recentLines.Add("친구: " + Trunc(text, 200));
         if (recentLines.Count > 40) recentLines.RemoveRange(0, recentLines.Count - 40);
         Personality.State.TurnsSinceTune++;
@@ -298,7 +318,13 @@ public sealed class App : ApplicationContext
                 chat.SetBusy(false);
                 chat.HideApproval();
                 pending = null;
-                if (d.IsError && !string.IsNullOrEmpty(d.Message)) chat.Append(ChatForm.Role.Error, d.Message);
+                if (d.IsError && AIConnect.IsAuthError(d.Message) && Brain.FindClaude() != null)
+                {
+                    aiStatus = AIStatus.LoggedOut;
+                    if (lastSent is string t2) pendingAI = () => Send(t2);
+                    OfferConnect(AIStatus.LoggedOut);
+                }
+                else if (d.IsError && !string.IsNullOrEmpty(d.Message)) chat.Append(ChatForm.Role.Error, d.Message);
                 pet.Emote = d.IsError ? Emote.None : Emote.Heart;
                 PetForm.After(2500, () => { if (pet.Emote == Emote.Heart) pet.Emote = Emote.None; });
                 break;
@@ -309,6 +335,13 @@ public sealed class App : ApplicationContext
                 chat.HideApproval();
                 pending = null;
                 pet.Emote = Emote.None;
+                if (Brain.FindClaude() == null || AIConnect.IsAuthError(f.Message))
+                {
+                    aiStatus = Brain.FindClaude() == null ? AIStatus.Missing : AIStatus.LoggedOut;
+                    if (lastSent is string t1) pendingAI = () => Send(t1);
+                    OfferConnect(aiStatus.Value);
+                    break;
+                }
                 if (!chat.IsOpen) OpenChat();
                 chat.Append(ChatForm.Role.Error, f.Message);
                 break;
@@ -333,6 +366,186 @@ public sealed class App : ApplicationContext
         brain.Respond(id, allow, input);
         pet.Emote = Emote.Think;
         chat.Append(ChatForm.Role.System, allow ? $"✅ 허용함: {ActionQueue.Friendly(tool)}" + (always ? " (이 대화 동안 항상)" : "") : $"❌ 거부함: {ActionQueue.Friendly(tool)}");
+    }
+
+    void AskPersona(string name)
+    {
+        askingPersona = true;
+        DinoSays($"그런데 {name}는 어떤 친구가 좋아? 다정한 단짝, 장난꾸러기, 차분한 조언자, 열정 응원단, 호기심 탐험가 중에 골라 줘! (아무거나 괜찮으면 그냥 말 걸어 줘)");
+    }
+
+    // MARK: AI connection (first run)
+
+    /// Checks the AI; when it isn't ready and `offer` is set, the dino asks to connect and shows the card.
+    /// `then` runs right away when connected, or later once the connection succeeds.
+    void EnsureAI(bool offer, Action then)
+    {
+        if (aiStatus == AIStatus.Ok) { then?.Invoke(); return; }
+        if (then != null) pendingAI = then;
+        if (checkingAI) return;
+        checkingAI = true;
+        AIConnect.Check(Ui, st =>
+        {
+            checkingAI = false;
+            aiStatus = st;
+            if (st == AIStatus.Ok) { Connected(false); return; }
+            if (offer) OfferConnect(st);
+        });
+    }
+
+    void OfferConnect(AIStatus st)
+    {
+        if (!chat.IsOpen)
+        {
+            pet.Wake();
+            pet.Leash = new PointF(pet.SpriteRect.X, pet.SpriteRect.Y);
+            pet.Bubble.Hide();
+            chat.RefreshHeader();
+            chat.OpenNear(pet.SpriteRect);
+        }
+        if (!connectCard && !installing)
+            DinoSays(store.State.KidMode
+                ? "나랑 이야기하려면 AI 친구를 연결해야 해! 어른한테 같이 하자고 말해 줘!"
+                : "나랑 이야기하려면 AI 친구를 연결해야 해! 같이 해 볼까?");
+        ShowConnectCard(st);
+        StartConnectPoll();
+    }
+
+    void ShowConnectCard(AIStatus st)
+    {
+        if (installing) return;
+        connectCard = true;
+        const string account = "Claude 계정이 필요해요. 없으면 claude.ai 에서 가입할 수 있어요.";
+        string kid = store.State.KidMode ? " (보호자 확인)" : "";
+        if (installFailed)
+            chat.ShowConnect("설치가 잘 안 됐어. 안내 페이지를 보고 같이 설치해 보자!\n" + account,
+                "설치 안내 페이지 열기", "PowerShell: " + AIConnect.InstallCommand + "\n\n" + installLog);
+        else if (st == AIStatus.Missing)
+            chat.ShowConnect("🔌 AI 친구(Claude Code)가 아직 설치되지 않았어.\n" + account,
+                "자동으로 설치하기" + kid, "공식 설치 스크립트를 실행해요 (PowerShell):\n" + AIConnect.InstallCommand);
+        else
+            chat.ShowConnect("🔑 AI 친구는 설치돼 있는데 로그인이 필요해. 브라우저에서 로그인하고 돌아와 줘!\n" + account,
+                "로그인하기" + kid, "새 명령 창에서 실행해요: claude auth login");
+    }
+
+    void ConnectChoice(int i)
+    {
+        var st = aiStatus ?? AIStatus.Missing;
+        switch (i)
+        {
+            case 0:
+                if (installFailed) { AIConnect.OpenUrl(AIConnect.InstallGuideUrl); ShowConnectCard(st); return; }
+                if (store.State.KidMode && !ParentGate($"AI 친구를 {(st == AIStatus.Missing ? "설치" : "로그인")}하려면 보호자 확인이 필요해요."))
+                { ShowConnectCard(st); return; }
+                if (st == AIStatus.Missing) RunInstall();
+                else
+                {
+                    if (AIConnect.OpenLogin()) DinoSays("로그인 창을 열었어! 브라우저에서 로그인하고 돌아와 줘. 연결되면 내가 알려 줄게!");
+                    else chat.Append(ChatForm.Role.Error, "로그인 창을 열지 못했어요.");
+                    ShowConnectCard(st);
+                }
+                StartConnectPoll();
+                break;
+            case 1:
+                connectPoll.Stop();
+                pendingAI = null;
+                DinoSays("알겠어! 그럼 그냥 같이 놀자 🦖 연결하고 싶으면 나를 우클릭해서 \"🔌 AI 연결하기\"를 눌러 줘.");
+                break;
+            default:
+                chat.SetStatus("연결 확인하는 중");
+                AIConnect.Check(Ui, s2 =>
+                {
+                    chat.SetStatus(null);
+                    aiStatus = s2;
+                    if (s2 == AIStatus.Ok) Connected(true);
+                    else { DinoSays("아직 연결이 안 됐어. 조금만 더 해 보자!"); ShowConnectCard(s2); StartConnectPoll(); }
+                });
+                break;
+        }
+    }
+
+    void RunInstall()
+    {
+        installing = true;
+        installFailed = false;
+        chat.HideApproval();
+        chat.SetStatus("설치하는 중");
+        DinoSays("설치를 시작할게! 몇 분 걸릴 수 있어. 기다리는 동안 나 쓰다듬어 줄래? 🦖");
+        AIConnect.Install(Ui, (ok, log) =>
+        {
+            installing = false;
+            chat.SetStatus(null);
+            installLog = log;
+            if (!ok) { installFailed = true; DinoSays("앗, 설치가 잘 안 됐어 😢"); ShowConnectCard(AIStatus.Missing); return; }
+            AIConnect.Check(Ui, s2 =>
+            {
+                aiStatus = s2;
+                if (s2 == AIStatus.Ok) { Connected(true); return; }
+                DinoSays("설치 다 했어! 이제 로그인만 하면 돼.");
+                ShowConnectCard(s2);
+            });
+        });
+    }
+
+    void StartConnectPoll()
+    {
+        connectPollUntil = DateTime.Now.AddMinutes(15);
+        if (!connectPoll.Enabled) connectPoll.Start();
+    }
+
+    void PollAI()
+    {
+        if (DateTime.Now > connectPollUntil) { connectPoll.Stop(); return; }
+        if (checkingAI || installing) return;
+        checkingAI = true;
+        AIConnect.Check(Ui, st =>
+        {
+            checkingAI = false;
+            if (st == AIStatus.Ok && aiStatus != AIStatus.Ok) { aiStatus = AIStatus.Ok; Connected(true); }
+            else if (st != aiStatus && st != AIStatus.Ok) { aiStatus = st; if (connectCard) ShowConnectCard(st); }
+        });
+    }
+
+    void Connected(bool announce)
+    {
+        connectPoll.Stop();
+        installFailed = false;
+        if (connectCard) { connectCard = false; chat.HideApproval(); }
+        if (announce)
+        {
+            pet.Celebrate();
+            if (!chat.IsOpen) OpenChat();
+            DinoSays("연결됐다! 이제 이야기하자 🦖");
+        }
+        var next = pendingAI;
+        pendingAI = null;
+        if (next != null) { if (announce) PetForm.After(1200, next); else next(); }
+    }
+
+    void ConnectFromMenu()
+    {
+        aiStatus = null;
+        if (!store.State.Hatched) { pet.Say("먼저 알에서 나와야 해요!"); return; }
+        AIConnect.Check(Ui, st =>
+        {
+            aiStatus = st;
+            if (st == AIStatus.Ok) { connectPoll.Stop(); pet.Say("AI 친구랑 잘 연결돼 있어! 🦖", 3, speak: false); }
+            else OfferConnect(st);
+        });
+    }
+
+    /// Simple parent gate (multiplication). Returns true when answered correctly.
+    bool ParentGate(string why)
+    {
+        int a = Rng.Next(12, 20), b = Rng.Next(3, 10);
+        string answer = Prompt.Ask("보호자 확인", $"{why}\n\n{a} × {b} = ?", "");
+        if (answer == null) return false;
+        if (!int.TryParse(answer.Trim(), out int got) || got != a * b)
+        {
+            pet.Say("앗, 보호자 확인이 틀렸어요!", 3, speak: false);
+            return false;
+        }
+        return true;
     }
 
     // MARK: Personality
@@ -450,6 +663,7 @@ public sealed class App : ApplicationContext
     {
         if (!store.State.Hatched) { pet.Say("먼저 알에서 나와야 해요!"); return; }
         if (designing) { chat.Append(ChatForm.Role.System, "지금 그리는 중이야. 조금만 기다려 줘!"); return; }
+        if (aiStatus != AIStatus.Ok) { EnsureAI(true, () => StartDesign(description, image)); return; }
         designing = true;
         lastDesign = (description, image);
         if (!chat.IsOpen) OpenChat();
@@ -499,6 +713,7 @@ public sealed class App : ApplicationContext
 
     void DesignFromMenu()
     {
+        if (store.State.Hatched && aiStatus != AIStatus.Ok) { EnsureAI(true, DesignFromMenu); return; }
         using var f = new Form
         {
             Text = "🎨 외형 바꾸기", FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterScreen,
@@ -619,6 +834,7 @@ public sealed class App : ApplicationContext
         m.Items.Add(Item("성장 장식 보이기 (목도리·날개·왕관)", () => store.Update(x => x.ShowDecor = !x.ShowDecor), s.ShowDecor));
         m.Items.Add(new ToolStripSeparator());
         m.Items.Add(Item(s.KidMode ? "🖥️ 컴퓨터 조작 켜기 (보호자 확인)…" : "✅ 컴퓨터 조작 켜짐 — 끄기", ToggleMode));
+        m.Items.Add(Item("🔌 AI 연결하기", ConnectFromMenu));
         m.Items.Add(Item("이름 바꾸기…", Rename));
         m.Items.Add(Item("알부터 다시 시작…", ResetEgg));
         m.Items.Add(new ToolStripSeparator());
@@ -652,15 +868,7 @@ public sealed class App : ApplicationContext
             chat.Append(ChatForm.Role.System, "컴퓨터 조작을 껐어요. 이제 대화만 할게요.");
             return;
         }
-        int a = Rng.Next(12, 20), b = Rng.Next(3, 10);
-        string answer = Prompt.Ask("보호자 확인",
-            $"컴퓨터 조작을 켜면 공룡이 명령 실행과 앱 조작을 할 수 있어요 (실행 전마다 허용 여부를 물어봐요).\n\n{a} × {b} = ?", "");
-        if (answer == null) return;
-        if (!int.TryParse(answer.Trim(), out int got) || got != a * b)
-        {
-            pet.Say("앗, 보호자 확인이 틀렸어요!", 3, speak: false);
-            return;
-        }
+        if (!ParentGate("컴퓨터 조작을 켜면 공룡이 명령 실행과 앱 조작을 할 수 있어요 (실행 전마다 허용 여부를 물어봐요).")) return;
         store.Update(s => s.KidMode = false);
         brain.Reset();
         chat.RefreshHeader();

@@ -64,6 +64,17 @@ if cli.contains("--selftest") {
     check("plain command runs right away", !ActionQueue.needsQuiet(tool: "Bash", input: ["command": "ls ~/Desktop"]))
     check("windows sendkeys needs quiet", ActionQueue.needsQuiet(tool: "Bash", input: ["command": "powershell -c \"$w.SendKeys('a')\""]))
 
+    // AI connection status
+    check("ai: not found → missing", AIConnect.classify(found: false, output: "", exitCode: 0) == .missing)
+    check("ai: loggedIn false → loggedOut", AIConnect.classify(found: true, output: "{\"loggedIn\": false}", exitCode: 1) == .loggedOut)
+    check("ai: loggedIn true → ok", AIConnect.classify(found: true, output: "noise\n{\"loggedIn\": true, \"authMethod\": \"x\"}", exitCode: 0) == .ok)
+    check("ai: old CLI without auth status → ok", AIConnect.classify(found: true, output: "error: unknown command 'auth'", exitCode: 1) == .ok)
+    check("ai: API key counts as connected", AIConnect.classify(found: true, output: "{\"loggedIn\": false}", exitCode: 1, hasAPIKey: true) == .ok)
+    check("ai: auth errors detected", AIConnect.isAuthError("Invalid API key · Please run /login") && !AIConnect.isAuthError("파일을 찾을 수 없어요"))
+    setenv("DINOPET_NO_AI", "1", 1)
+    check("ai: DINOPET_NO_AI hides claude", Brain.findClaude() == nil && AIConnect.disabled)
+    unsetenv("DINOPET_NO_AI")
+
     // personality: clamps, caps, filters
     let p0 = PersonalityState()
     let small = Personality.apply(["deltas": ["verbosity": -0.5]], to: p0)!
@@ -153,6 +164,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var askingPersona = false
     private var recentLines: [String] = []     // recent conversation, for personality tuning
     private var tuning = false
+    // AI connection (first run)
+    private var aiStatus: AIStatus?
+    private var connectCard = false            // the choice card currently belongs to the connect flow
+    private var connectPoll: Timer?
+    private var connectPollUntil = Date()
+    private var checkingAI = false
+    private var installing = false
+    private var installFailed = false
+    private var installLog = ""
+    private var pendingAI: (() -> Void)?
+    private var lastSent: String?       // what to do once connected (e.g. send the waiting message)
     private var careTimer: Timer?
     private var lastHungryNudge = Date()
     private var bedtimeNudgedDay = ""
@@ -190,11 +212,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         chat.onApproval = { [weak self] allow, always in self?.answerPermission(allow: allow, always: always) }
         chat.onChip = { [weak self] i in self?.chip(i) }
-        chat.onChoice = { [weak self] i in self?.designChoice(i) }
+        chat.onChoice = { [weak self] i in
+            guard let self else { return }
+            if self.connectCard { self.connectCard = false; self.connectChoice(i) } else { self.designChoice(i) }
+        }
         chat.onDropImage = { [weak self] data in self?.startDesign(description: nil, image: data) }
         Look.refresh()
 
         brain.onEvent = { [weak self] e in self?.handle(e) }
+        if store.state.hatched && store.state.friendName != nil {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.ensureAI(offer: true, then: nil) }
+        }
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.button?.image = statusBarImage()
@@ -231,6 +259,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 case "bond": self.store.state.bond = Int(arg) ?? 0; self.chat.refreshHeader()
                 case "grow": self.grew(Companion.addBond(.feed))
                 case "close": self.chat.close(); self.pet.leash = nil
+                case "choose": self.chat.demoChoose(Int(arg) ?? 0)     // press a card button
+                case "dump": print("CHAT", self.chat.demoText.replacingOccurrences(of: "\n", with: " ⏎ "))
                 case "snap":   // snapshot the chat panel and the pet into <arg>-chat.png / <arg>-pet.png
                     for (view, suffix) in [(self.chat.panel.contentView, "chat"), (self.pet.view as NSView?, "pet")] {
                         guard let v = view, let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { continue }
@@ -353,7 +383,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 askingName = true
                 dinoSays("안녕! 나는 \(store.state.name)야. 알에서 막 나왔어! 너는 이름이 뭐야?")
             }
-        } else if chat.isEmpty {
+        } else if aiStatus != .ok && !connectCard {
+            ensureAI(offer: true) { [weak self] in self?.greetIfEmpty() }
+        } else { greetIfEmpty() }
+    }
+
+    private func greetIfEmpty() {
+        if chat.isEmpty && !connectCard {
             dinoSays(store.state.kidMode
                      ? "\(Companion.friend)! 오늘은 뭐 하고 놀까? 아래 버튼을 눌러도 좋아!"
                      : "안녕! 무엇을 도와줄까? 터미널 작업이나 앱 제어도 할 수 있어. 실행 전에는 꼭 허락받을게.")
@@ -380,9 +416,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             dinoSays("\(name)! 멋진 이름이다! 이제 우리는 친구야 🦖 나랑 이야기하고, 퀴즈도 하고, 밥도 같이 먹자!")
             chat.refreshHeader()
-            askingPersona = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
-                self?.dinoSays("그런데 \(name)는 어떤 친구가 좋아? 다정한 단짝, 장난꾸러기, 차분한 조언자, 열정 응원단, 호기심 탐험가 중에 골라 줘! (아무거나 괜찮으면 그냥 말 걸어 줘)")
+                self?.ensureAI(offer: true) { self?.askPersona(name) }
             }
             return
         }
@@ -392,6 +427,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                          ("응원", "cheer"), ("열정", "cheer"), ("탐험", "explorer"), ("호기심", "explorer")]
             if let pick = picks.first(where: { text.contains($0.0) }) { setPreset(pick.1); return }
         }
+        if aiStatus != .ok {                      // hold the message until the AI is connected
+            ensureAI(offer: true) { [weak self] in self?.send(text) }
+            return
+        }
+        lastSent = text
         recentLines.append("친구: \(text.prefix(200))")
         if recentLines.count > 40 { recentLines.removeFirst(recentLines.count - 40) }
         Personality.state.turnsSinceTune += 1
@@ -445,7 +485,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             chat.setBusy(false)
             chat.hideApproval()
             pendingPermission = nil
-            if isError, let m = message, !m.isEmpty { chat.append(role: .error, m) }
+            if isError, let m = message, AIConnect.isAuthError(m), Brain.findClaude() != nil {
+                aiStatus = .loggedOut
+                if let t = lastSent { pendingAI = { [weak self] in self?.send(t) } }
+                offerConnect(.loggedOut)
+            } else if isError, let m = message, !m.isEmpty { chat.append(role: .error, m) }
             pet.emote = isError ? .none : .heart
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
                 if self?.pet.emote == .heart { self?.pet.emote = .none }
@@ -457,6 +501,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             chat.hideApproval()
             pendingPermission = nil
             pet.emote = .none
+            if Brain.findClaude() == nil || AIConnect.isAuthError(msg) {
+                aiStatus = Brain.findClaude() == nil ? .missing : .loggedOut
+                if let t = lastSent { pendingAI = { [weak self] in self?.send(t) } }
+                offerConnect(aiStatus!)
+                return
+            }
             if !chat.isOpen { openChat() }
             chat.append(role: .error, msg)
         }
@@ -474,6 +524,178 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         brain.respond(requestId: p.id, allow: allow, input: p.input)
         pet.emote = .think
         chat.append(role: .system, allow ? "✅ 허용함: \(ChatPanel.friendly(p.tool))" + (always ? " (이 대화 동안 항상)" : "") : "❌ 거부함: \(ChatPanel.friendly(p.tool))")
+    }
+
+    private func askPersona(_ name: String) {
+        askingPersona = true
+        dinoSays("그런데 \(name)는 어떤 친구가 좋아? 다정한 단짝, 장난꾸러기, 차분한 조언자, 열정 응원단, 호기심 탐험가 중에 골라 줘! (아무거나 괜찮으면 그냥 말 걸어 줘)")
+    }
+
+    // MARK: AI connection (first run)
+
+    /// Checks the AI; when it isn't ready and `offer` is set, the dino asks to connect and shows the card.
+    /// `then` runs right away when connected, or later once the connection succeeds.
+    func ensureAI(offer: Bool, then: (() -> Void)?) {
+        if aiStatus == .ok { then?(); return }
+        if then != nil { pendingAI = then }
+        guard !checkingAI else { return }
+        checkingAI = true
+        AIConnect.check { [weak self] st in
+            guard let self else { return }
+            self.checkingAI = false
+            self.aiStatus = st
+            if st == .ok { self.connected(announce: false); return }
+            if offer { self.offerConnect(st) }
+        }
+    }
+
+    private func offerConnect(_ st: AIStatus) {
+        if !chat.isOpen {
+            pet.wake()
+            pet.leash = pet.window.frame.origin
+            pet.bubble.orderOut(nil)
+            chat.open(near: pet.spriteRect)
+        }
+        if !connectCard && !installing {
+            dinoSays(store.state.kidMode
+                     ? "나랑 이야기하려면 AI 친구를 연결해야 해! 어른한테 같이 하자고 말해 줘!"
+                     : "나랑 이야기하려면 AI 친구를 연결해야 해! 같이 해 볼까?")
+        }
+        showConnectCard(st)
+        startConnectPoll()
+    }
+
+    private func showConnectCard(_ st: AIStatus) {
+        guard !installing else { return }
+        connectCard = true
+        let account = "Claude 계정이 필요해요. 없으면 claude.ai 에서 가입할 수 있어요."
+        let kid = store.state.kidMode ? " (보호자 확인)" : ""
+        if installFailed {
+            chat.showConnect("설치가 잘 안 됐어. 안내 페이지를 보고 같이 설치해 보자!\n" + account,
+                             primary: "설치 안내 페이지 열기", details: "curl -fsSL https://claude.ai/install.sh | bash\n\n" + installLog)
+        } else if st == .missing {
+            chat.showConnect("🔌 AI 친구(Claude Code)가 아직 설치되지 않았어.\n" + account,
+                             primary: "자동으로 설치하기" + kid, details: "공식 설치 스크립트를 실행해요:\ncurl -fsSL https://claude.ai/install.sh | bash")
+        } else {
+            chat.showConnect("🔑 AI 친구는 설치돼 있는데 로그인이 필요해. 브라우저에서 로그인하고 돌아와 줘!\n" + account,
+                             primary: "로그인하기" + kid, details: "새 터미널 창에서 실행해요: claude auth login")
+        }
+    }
+
+    private func connectChoice(_ i: Int) {
+        let st = aiStatus ?? .missing
+        switch i {
+        case 0:
+            if installFailed { NSWorkspace.shared.open(AIConnect.installGuideURL); showConnectCard(st); return }
+            if store.state.kidMode && !parentGate("AI 친구를 \(st == .missing ? "설치" : "로그인")하려면 보호자 확인이 필요해요.") {
+                showConnectCard(st); return
+            }
+            if st == .missing { runInstall() } else {
+                if AIConnect.openLogin() { dinoSays("로그인 창을 열었어! 브라우저에서 로그인하고 돌아와 줘. 연결되면 내가 알려 줄게!") }
+                else { chat.append(role: .error, "로그인 창을 열지 못했어요.") }
+                showConnectCard(st)
+            }
+            startConnectPoll()
+        case 1:
+            stopConnectPoll()
+            pendingAI = nil
+            dinoSays("알겠어! 그럼 그냥 같이 놀자 🦖 연결하고 싶으면 나를 우클릭해서 \"🔌 AI 연결하기\"를 눌러 줘.")
+        default:
+            chat.setStatus("연결 확인하는 중")
+            AIConnect.check { [weak self] st in
+                guard let self else { return }
+                self.chat.setStatus(nil)
+                self.aiStatus = st
+                if st == .ok { self.connected(announce: true) }
+                else { self.dinoSays("아직 연결이 안 됐어. 조금만 더 해 보자!"); self.showConnectCard(st); self.startConnectPoll() }
+            }
+        }
+    }
+
+    private func runInstall() {
+        installing = true
+        installFailed = false
+        chat.hideApproval()
+        chat.setStatus("설치하는 중")
+        dinoSays("설치를 시작할게! 몇 분 걸릴 수 있어. 기다리는 동안 나 쓰다듬어 줄래? 🦖")
+        AIConnect.install { [weak self] ok, log in
+            guard let self else { return }
+            self.installing = false
+            self.chat.setStatus(nil)
+            self.installLog = log
+            if !ok { self.installFailed = true; self.dinoSays("앗, 설치가 잘 안 됐어 😢"); self.showConnectCard(.missing); return }
+            AIConnect.check { st in
+                self.aiStatus = st
+                if st == .ok { self.connected(announce: true); return }
+                self.dinoSays("설치 다 했어! 이제 로그인만 하면 돼.")
+                self.showConnectCard(st)
+            }
+        }
+    }
+
+    private func startConnectPoll() {
+        connectPollUntil = Date().addingTimeInterval(15 * 60)
+        guard connectPoll == nil else { return }
+        connectPoll = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            if Date() > self.connectPollUntil { self.stopConnectPoll(); return }
+            guard !self.checkingAI, !self.installing else { return }
+            self.checkingAI = true
+            AIConnect.check { st in
+                self.checkingAI = false
+                if st == .ok && self.aiStatus != .ok { self.aiStatus = .ok; self.connected(announce: true) }
+                else if st != self.aiStatus && st != .ok { self.aiStatus = st; if self.connectCard { self.showConnectCard(st) } }
+            }
+        }
+    }
+
+    private func stopConnectPoll() { connectPoll?.invalidate(); connectPoll = nil }
+
+    private func connected(announce: Bool) {
+        stopConnectPoll()
+        installFailed = false
+        if connectCard { connectCard = false; chat.hideApproval() }
+        if announce {
+            pet.celebrate()
+            if !chat.isOpen { openChat() }
+            dinoSays("연결됐다! 이제 이야기하자 🦖")
+        }
+        let next = pendingAI
+        pendingAI = nil
+        if let next { DispatchQueue.main.asyncAfter(deadline: .now() + (announce ? 1.2 : 0)) { next() } }
+    }
+
+    @objc func menuConnectAI() {
+        aiStatus = nil
+        if !store.state.hatched { pet.say("먼저 알에서 나와야 해요!"); return }
+        AIConnect.check { [weak self] st in
+            guard let self else { return }
+            self.aiStatus = st
+            if st == .ok {
+                self.stopConnectPoll()
+                self.pet.say("AI 친구랑 잘 연결돼 있어! 🦖", duration: 3, speak: false)
+            } else { self.offerConnect(st) }
+        }
+    }
+
+    /// Simple parent gate (multiplication). Returns true when answered correctly.
+    func parentGate(_ why: String) -> Bool {
+        NSApp.activate(ignoringOtherApps: true)
+        let a = Int.random(in: 12...19), b = Int.random(in: 3...9)
+        let alert = NSAlert()
+        alert.messageText = "보호자 확인"
+        alert.informativeText = "\(why)\n\n\(a) × \(b) = ?"
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 120, height: 24))
+        alert.accessoryView = field
+        alert.addButton(withTitle: "확인")
+        alert.addButton(withTitle: "취소")
+        alert.window.initialFirstResponder = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return false }
+        guard Int(field.stringValue.trimmingCharacters(in: .whitespaces)) == a * b else {
+            pet.say("앗, 보호자 확인이 틀렸어요!", duration: 3, speak: false)
+            return false
+        }
+        return true
     }
 
     // MARK: Personality
@@ -587,6 +809,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func startDesign(description: String?, image: Data?) {
         guard store.state.hatched else { pet.say("먼저 알에서 나와야 해요!"); return }
         guard !designing else { chat.append(role: .system, "지금 그리는 중이야. 조금만 기다려 줘!"); return }
+        if aiStatus != .ok { ensureAI(offer: true) { [weak self] in self?.startDesign(description: description, image: image) }; return }
         designing = true
         lastDesign = (description, image)
         if !chat.isOpen { openChat() }
@@ -632,6 +855,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func menuDesign() {
+        if store.state.hatched && aiStatus != .ok { ensureAI(offer: true) { [weak self] in self?.menuDesign() }; return }
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "🎨 외형 바꾸기"
@@ -771,6 +995,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         m.addItem(.separator())
         let mode = item(s.kidMode ? "🖥️ 컴퓨터 조작 켜기 (보호자 확인)…" : "✅ 컴퓨터 조작 켜짐 — 끄기", #selector(menuMode))
         m.addItem(mode)
+        m.addItem(item("🔌 AI 연결하기", #selector(menuConnectAI)))
         m.addItem(item("이름 바꾸기…", #selector(menuRename)))
         m.addItem(item("알부터 다시 시작…", #selector(menuReset)))
         m.addItem(.separator())
@@ -817,21 +1042,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             chat.append(role: .system, "컴퓨터 조작을 껐어요. 이제 대화만 할게요.")
             return
         }
-        NSApp.activate(ignoringOtherApps: true)
-        let a = Int.random(in: 12...19), b = Int.random(in: 3...9)
-        let alert = NSAlert()
-        alert.messageText = "보호자 확인"
-        alert.informativeText = "컴퓨터 조작을 켜면 공룡이 터미널 명령과 앱 조작을 할 수 있어요 (실행 전마다 허용 여부를 물어봐요).\n\n\(a) × \(b) = ?"
-        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 120, height: 24))
-        alert.accessoryView = field
-        alert.addButton(withTitle: "확인")
-        alert.addButton(withTitle: "취소")
-        alert.window.initialFirstResponder = field
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        guard Int(field.stringValue.trimmingCharacters(in: .whitespaces)) == a * b else {
-            pet.say("앗, 보호자 확인이 틀렸어요!", duration: 3, speak: false)
-            return
-        }
+        guard parentGate("컴퓨터 조작을 켜면 공룡이 터미널 명령과 앱 조작을 할 수 있어요 (실행 전마다 허용 여부를 물어봐요).") else { return }
         store.state.kidMode = false
         brain.reset()
         chat.append(role: .system, "이제 컴퓨터 조작을 도와줄 수 있어요. 실행하기 전에 매번 물어볼게요.")
