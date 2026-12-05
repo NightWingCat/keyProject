@@ -212,6 +212,8 @@ static class SelfTest
             Check("adapter: mock error surfaced", Adapter.RunSync(Mock("error"), pingReq).Error == "가짜 AI 오류");
             var slow = Adapter.RunSync(Mock("sleep"), pingReq, 1500);
             Check("adapter: timeout", slow.Reply == null && slow.Error?.Contains("초 안에") == true);
+            Check("adapter: stderr in the system code page is still readable", Adapter.DecodeStderr(System.Text.Encoding.UTF8.GetBytes("오류")) == "오류"
+                  && Adapter.DecodeStderr(new byte[] { 0xBF, 0xC0, 0xB7, 0xF9 }) is string cp && !cp.Contains('\uFFFD'));
             Check("adapter: missing command explained", Adapter.RunSync(new AdapterConfig("x", @"C:\nonexistent\ai.exe", new List<string>(), false), pingReq).Error != null);
             var ap = Adapter.Prompt(@"C:\A\DinoPet.exe", @"C:\S", @"C:\S\adapter");
             Check("adapter: prompt has real paths, spec and check command", ap.Contains(@"C:\S\adapter") && ap.Contains("\"C:\\A\\DinoPet.exe\" --check-adapter") && ap.Contains("\"wantJson\"") && ap.Contains("API 키") && ap.Contains("powershell.exe"));

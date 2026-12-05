@@ -138,7 +138,7 @@ public static class Adapter
             FileName = Environment.ExpandEnvironmentVariables(c.Command),
             UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
-            StandardOutputEncoding = new UTF8Encoding(false), StandardErrorEncoding = new UTF8Encoding(false),
+            StandardOutputEncoding = new UTF8Encoding(false),
             StandardInputEncoding = new UTF8Encoding(false),
         };
         foreach (var a in c.Args) psi.ArgumentList.Add(a);
@@ -151,12 +151,12 @@ public static class Adapter
         {
             started?.Invoke(p);
             var outTask = p.StandardOutput.ReadToEndAsync();
-            var errTask = p.StandardError.ReadToEndAsync();
+            var errTask = ReadAllAsync(p.StandardError.BaseStream);
             try { p.StandardInput.Write(request.ToJsonString()); p.StandardInput.Close(); } catch { }
             bool exited = p.WaitForExit(timeoutMs);
             if (!exited) { try { p.Kill(true); } catch { } }
             string err = "";
-            try { errTask.Wait(3000); err = errTask.IsCompletedSuccessfully ? errTask.Result : ""; } catch { }
+            try { errTask.Wait(3000); err = errTask.IsCompletedSuccessfully ? DecodeStderr(errTask.Result) : ""; } catch { }
             if (err.Length > 1500) err = err[^1500..];
             if (!exited) return (null, $"어댑터가 {timeoutMs / 1000}초 안에 대답하지 않았어요.", err);
             string output = "";
@@ -166,6 +166,32 @@ public static class Adapter
             if (p.ExitCode != 0) return (null, $"어댑터가 오류로 끝났어요 (종료 코드 {p.ExitCode}).", err);
             return (text, null, err);
         }
+    }
+
+    static async Task<byte[]> ReadAllAsync(Stream s)
+    {
+        using var ms = new MemoryStream();
+        await s.CopyToAsync(ms);
+        return ms.ToArray();
+    }
+
+    /// stderr is usually UTF-8, but Windows tools (and .NET crash messages) often write the system code page (e.g. CP949).
+    public static string DecodeStderr(byte[] d)
+    {
+        string utf8 = new UTF8Encoding(false).GetString(d);
+        if (!utf8.Contains('\uFFFD')) return utf8;
+        try
+        {
+            Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+            var ti = System.Globalization.CultureInfo.CurrentCulture.TextInfo;
+            foreach (int cp in new[] { ti.OEMCodePage, ti.ANSICodePage })
+            {
+                string s = Encoding.GetEncoding(cp).GetString(d);
+                if (!s.Contains('\uFFFD')) return s;
+            }
+        }
+        catch { }
+        return utf8;
     }
 
     /// Async wrapper; `done` runs on the UI thread.
@@ -236,15 +262,15 @@ public static class Adapter
     /// `--mock-adapter [jsonl|plain|error|sleep]`: a fake external AI for tests. Echoes the last user message.
     public static int MockMain(string mode)
     {
-        Console.InputEncoding = new UTF8Encoding(false);
-        Console.OutputEncoding = new UTF8Encoding(false);
-        string input = Console.In.ReadToEnd();
+        // WinExe with redirected pipes has no console: never touch Console.*Encoding, wrap the raw streams instead
+        using var rd = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
+        using var w = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true };
+        string input = rd.ReadToEnd();
         JsonObject o = null;
         try { o = JsonNode.Parse(input) as JsonObject; } catch { }
         string last = "";
         try { last = (string)(o?["messages"] as JsonArray)?.LastOrDefault()?["content"] ?? ""; } catch { }
         string reply = (bool?)o?["wantJson"] == true ? "{\"note\":\"mock\"}" : "(가짜 AI) " + (last.Length > 200 ? last[..200] : last);
-        var w = Console.Out;
         switch (mode)
         {
             case "plain": w.WriteLine(reply); break;
@@ -284,8 +310,12 @@ public static class Adapter
                 if (!string.IsNullOrEmpty(r.Stderr)) lines.Add("stderr:\n" + r.Stderr);
             }
         }
-        Console.OutputEncoding = new UTF8Encoding(false);
-        foreach (var l in lines) Console.WriteLine(l);
+        try
+        {
+            using var w = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true };
+            foreach (var l in lines) w.WriteLine(l);
+        }
+        catch { }
         try { Directory.CreateDirectory(Dir); File.WriteAllLines(Path.Combine(Dir, "check.txt"), lines); } catch { }
         return code;
     }
