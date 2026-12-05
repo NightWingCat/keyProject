@@ -1,0 +1,229 @@
+using System.Drawing;
+
+namespace DinoPet;
+
+/// The chat window that opens when the dinosaur is clicked.
+public sealed class ChatForm : Form
+{
+    public enum Role { Me, Dino, Tool, Error, System }
+
+    public Action<string> OnSend;
+    public Action OnStop, OnNewChat, OnChatClosed;
+    public Action<bool, bool> OnApproval;     // allow, always
+    public Action<int> OnChip;
+
+    public static readonly string[] Chips = { "📖 이야기", "❓ 퀴즈", "🔤 끝말잇기", "🍎 밥 주기" };
+
+    readonly Label header = new();
+    readonly RichTextBox log = new();
+    readonly TextBox input = new();
+    readonly Button send = new(), mic = new(), newChat = new();
+    readonly Panel approval = new();
+    readonly Label approvalLabel = new();
+    bool busy;
+
+    static readonly Color Bg = Color.FromArgb(0x1F, 0x26, 0x3A), Panel2 = Color.FromArgb(0x2A, 0x33, 0x4D),
+        Green = Color.FromArgb(0x3F, 0x8F, 0x35), Chip = Color.FromArgb(0x34, 0x45, 0x6B), Purple = Color.FromArgb(0x6B, 0x3F, 0xA0),
+        Red = Color.FromArgb(0xB0, 0x3A, 0x3A);
+
+    public ChatForm()
+    {
+        Text = "DinoPet";
+        FormBorderStyle = FormBorderStyle.FixedToolWindow;
+        StartPosition = FormStartPosition.Manual;
+        TopMost = true;
+        ShowInTaskbar = true;
+        AutoScaleMode = AutoScaleMode.Dpi;
+        AutoScaleDimensions = new SizeF(96, 96);
+        ClientSize = new Size(380, 500);
+        BackColor = Bg;
+        Font = new Font("Malgun Gothic", 10f);
+        Icon = Sprite.DinoIcon(32);
+
+        // transcript (fills)
+        log.ReadOnly = true;
+        log.BorderStyle = BorderStyle.None;
+        log.BackColor = Bg;
+        log.ForeColor = Color.White;
+        log.Dock = DockStyle.Fill;
+        log.Font = new Font("Malgun Gothic", 10.5f);
+        log.DetectUrls = false;
+        var logWrap = new Panel { Dock = DockStyle.Fill, Padding = new Padding(10, 6, 6, 6), BackColor = Bg };
+        logWrap.Controls.Add(log);
+        Controls.Add(logWrap);
+
+        // header (top)
+        var top = new Panel { Dock = DockStyle.Top, Height = 42, BackColor = Panel2, Padding = new Padding(10, 8, 8, 8) };
+        header.Dock = DockStyle.Fill;
+        header.ForeColor = Color.White;
+        header.Font = new Font("Malgun Gothic", 11f, FontStyle.Bold);
+        header.TextAlign = ContentAlignment.MiddleLeft;
+        Style(newChat, "새 대화", Chip);
+        newChat.Dock = DockStyle.Right; newChat.Width = 70;
+        newChat.Click += (_, _) => OnNewChat?.Invoke();
+        top.Controls.Add(header);
+        top.Controls.Add(newChat);
+        Controls.Add(top);
+
+        // approval card (bottom, hidden)
+        approval.Dock = DockStyle.Bottom;
+        approval.Height = 118;
+        approval.BackColor = Color.FromArgb(0x4A, 0x3B, 0x1E);
+        approval.Padding = new Padding(10, 6, 10, 6);
+        approval.Visible = false;
+        approvalLabel.Dock = DockStyle.Fill;
+        approvalLabel.ForeColor = Color.White;
+        var approveRow = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 36, FlowDirection = FlowDirection.LeftToRight, BackColor = Color.Transparent };
+        var allow = new Button(); Style(allow, "허용", Green); allow.Width = 70;
+        var always = new Button(); Style(always, "이 대화에서 항상", Chip); always.Width = 130;
+        var deny = new Button(); Style(deny, "거부", Red); deny.Width = 70;
+        allow.Click += (_, _) => OnApproval?.Invoke(true, false);
+        always.Click += (_, _) => OnApproval?.Invoke(true, true);
+        deny.Click += (_, _) => OnApproval?.Invoke(false, false);
+        approveRow.Controls.AddRange(new Control[] { allow, always, deny });
+        approval.Controls.Add(approvalLabel);
+        approval.Controls.Add(approveRow);
+        Controls.Add(approval);
+
+        // chips (bottom)
+        var chips = new TableLayoutPanel { Dock = DockStyle.Bottom, Height = 40, ColumnCount = 4, Padding = new Padding(8, 4, 8, 2), BackColor = Bg };
+        for (int i = 0; i < 4; i++) chips.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 25));
+        for (int i = 0; i < Chips.Length; i++)
+        {
+            var b = new Button(); Style(b, Chips[i], Chip);
+            b.Dock = DockStyle.Fill;
+            b.Margin = new Padding(2);
+            int idx = i;
+            b.Click += (_, _) => OnChip?.Invoke(idx);
+            chips.Controls.Add(b, i, 0);
+        }
+        Controls.Add(chips);
+
+        // input row (bottom-most)
+        var row = new Panel { Dock = DockStyle.Bottom, Height = 46, Padding = new Padding(10, 6, 10, 8), BackColor = Bg };
+        input.Dock = DockStyle.Fill;
+        input.Font = new Font("Malgun Gothic", 11f);
+        input.PlaceholderText = "말 걸기… 🎤 누르면 말로 해도 돼";
+        input.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == Keys.Enter && !e.Shift) { e.SuppressKeyPress = true; SendTapped(); }
+        };
+        Style(mic, "🎤", Purple); mic.Dock = DockStyle.Right; mic.Width = 40;
+        mic.Click += (_, _) => { input.Focus(); Native.VoiceTyping(); };
+        new ToolTip().SetToolTip(mic, "말로 하기 (Windows 음성 입력, Win+H)");
+        Style(send, "보내기", Green); send.Dock = DockStyle.Right; send.Width = 70;
+        send.Click += (_, _) => SendTapped();
+        row.Controls.Add(input);
+        row.Controls.Add(new Panel { Dock = DockStyle.Right, Width = 6, BackColor = Bg });
+        row.Controls.Add(mic);
+        row.Controls.Add(new Panel { Dock = DockStyle.Right, Width = 6, BackColor = Bg });
+        row.Controls.Add(send);
+        Controls.Add(row);
+
+        RefreshHeader();
+    }
+
+    static void Style(Button b, string text, Color c)
+    {
+        b.Text = text;
+        b.FlatStyle = FlatStyle.Flat;
+        b.FlatAppearance.BorderSize = 0;
+        b.BackColor = c;
+        b.ForeColor = Color.White;
+        b.Font = new Font("Malgun Gothic", 9.5f, FontStyle.Bold);
+        b.Cursor = Cursors.Hand;
+        b.UseVisualStyleBackColor = false;
+    }
+
+    public bool IsOpen => Visible;
+    public bool IsEmpty => log.TextLength == 0;
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        if (e.CloseReason == CloseReason.UserClosing)
+        {
+            e.Cancel = true;
+            Hide();
+            OnChatClosed?.Invoke();
+        }
+        base.OnFormClosing(e);
+    }
+
+    public void OpenNear(Rectangle sprite)
+    {
+        Position(sprite);
+        if (!Visible) Show();
+        Activate();
+        input.Focus();
+    }
+
+    public void Position(Rectangle sprite)
+    {
+        var wa = Screen.FromRectangle(sprite).WorkingArea;
+        int x = sprite.Right + 8;
+        if (x + Width > wa.Right) x = sprite.Left - Width - 8;
+        x = Math.Max(wa.Left, Math.Min(x, wa.Right - Width));
+        int y = Math.Max(wa.Top, Math.Min(sprite.Bottom - Height, wa.Bottom - Height));
+        Location = new Point(x, y);
+    }
+
+    public void CloseChat() { Hide(); OnChatClosed?.Invoke(); }
+
+    public void RefreshHeader()
+    {
+        var s = Store.Shared.State;
+        header.Text = $"🦖 {s.Name} · {Companion.Current.Name} {Companion.HeartsText}";
+        Text = s.KidMode ? $"{s.Name}와 이야기" : $"{s.Name} (보호자 모드)";
+    }
+
+    void SendTapped()
+    {
+        if (busy) { OnStop?.Invoke(); return; }
+        string t = input.Text.Trim();
+        if (t.Length == 0) return;
+        input.Clear();
+        Append(Role.Me, t);
+        OnSend?.Invoke(t);
+    }
+
+    public void SetBusy(bool b)
+    {
+        busy = b;
+        send.Text = b ? "멈추기" : "보내기";
+        send.BackColor = b ? Red : Green;
+    }
+
+    public void Append(Role role, string text)
+    {
+        var s = Store.Shared.State;
+        (string who, Color c) = role switch
+        {
+            Role.Me => ($"{Companion.Friend}: ", Color.FromArgb(0x9C, 0xC8, 0xFF)),
+            Role.Dino => ($"{s.Name}: ", Color.FromArgb(0xB6, 0xEA, 0x8F)),
+            Role.Tool => ("🔧 ", Color.FromArgb(0xC9, 0xB3, 0xFF)),
+            Role.Error => ("⚠️ ", Color.FromArgb(0xFF, 0x8A, 0x8A)),
+            _ => ("", Color.FromArgb(0xB0, 0xB8, 0xC8)),
+        };
+        if (log.TextLength > 0) log.AppendText("\n");
+        log.SelectionStart = log.TextLength;
+        log.SelectionLength = 0;
+        log.SelectionColor = c;
+        log.SelectionFont = new Font(log.Font, FontStyle.Bold);
+        log.AppendText(who);
+        log.SelectionColor = role is Role.Me or Role.Dino ? Color.White : c;
+        log.SelectionFont = log.Font;
+        log.AppendText(text.Trim() + "\n");
+        log.SelectionStart = log.TextLength;
+        log.ScrollToCaret();
+    }
+
+    public void ClearTranscript() => log.Clear();
+
+    public void ShowApproval(string tool, string summary)
+    {
+        approvalLabel.Text = $"공룡이 이걸 해도 될까요?\n[{tool}] {summary}";
+        approval.Visible = true;
+    }
+
+    public void HideApproval() => approval.Visible = false;
+}

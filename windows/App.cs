@@ -1,0 +1,422 @@
+using System.Drawing;
+using System.Text.Json.Nodes;
+
+namespace DinoPet;
+
+/// Wires the pet, chat, Claude brain and tray menu together (port of main.swift's AppDelegate).
+public sealed class App : ApplicationContext
+{
+    readonly Store store = Store.Shared;
+    readonly PetForm pet = new();
+    readonly ChatForm chat = new();
+    readonly Brain brain;
+    readonly NotifyIcon tray = new();
+    readonly System.Windows.Forms.Timer careTimer = new() { Interval = 60_000 };
+    (string id, string tool, JsonNode input)? pending;
+    bool askingName;
+    DateTime lastHungryNudge = DateTime.Now;
+    string bedtimeNudgedDay = "";
+    static readonly Random Rng = new();
+    static string Pick(params string[] a) => a[Rng.Next(a.Length)];
+
+    public App()
+    {
+        brain = new Brain(SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext());
+
+        pet.OnPetClick = ToggleChat;
+        pet.MenuProvider = BuildMenu;
+        pet.OnMoved = () => { };
+        pet.OnPetted = () =>
+        {
+            pet.Say(Pick("헤헤, 간지러워!", "기분 좋아~ 🦖", $"{Companion.Friend} 손 따뜻하다!", "더 쓰다듬어 줘!", "크앙~ 좋아!"), 2.5);
+            Grew(Companion.AddBond(Companion.Reason.Pet));
+        };
+        pet.OnAte = AfterEating;
+        pet.OnHatched = () => PetForm.After(6000, OpenChat);
+        pet.Start();
+
+        chat.OnSend = Send;
+        chat.OnStop = () => { brain.Interrupt(); Speaker.Stop(); };
+        chat.OnNewChat = () =>
+        {
+            brain.Reset();
+            chat.SetBusy(false);
+            pet.Emote = Emote.None;
+            chat.Append(ChatForm.Role.System, "새 대화를 시작했어.");
+        };
+        chat.OnChatClosed = () => pet.StayStill = false;
+        chat.OnApproval = AnswerPermission;
+        chat.OnChip = Chip;
+        brain.OnEvent = Handle;
+
+        tray.Icon = Sprite.DinoIcon(32);
+        tray.Text = "DinoPet";
+        tray.Visible = true;
+        tray.ContextMenuStrip = new ContextMenuStrip();
+        tray.ContextMenuStrip.Opening += (_, e) =>
+        {
+            var fresh = BuildMenu();
+            tray.ContextMenuStrip.Items.Clear();
+            tray.ContextMenuStrip.Items.AddRange(fresh.Items.Cast<ToolStripItem>().ToArray());
+            e.Cancel = false;
+        };
+        tray.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) OpenChat(); };
+
+        if (store.State.Hatched) WelcomeBack();
+        careTimer.Tick += (_, _) => CareCheck();
+        careTimer.Start();
+    }
+
+    protected override void ExitThreadCore()
+    {
+        brain.Shutdown();
+        Speaker.Stop();
+        tray.Visible = false;
+        base.ExitThreadCore();
+    }
+
+    // MARK: Companion moments
+
+    void WelcomeBack()
+    {
+        string today = Store.DayKey();
+        if (store.State.LastVisitDay != today)
+        {
+            store.Update(s => s.LastVisitDay = today);
+            Grew(Companion.AddBond(Companion.Reason.Visit));
+        }
+        PetForm.After(1500, () =>
+        {
+            if (store.State.FriendName == null) pet.Say("안녕! 나를 눌러서 네 이름을 알려 줄래? 🦖", 6, speak: false);
+            else
+            {
+                pet.Say(Companion.Greeting(), 6, speak: !Companion.IsBedtime);
+                if (Companion.IsBedtime) PetForm.After(6000, pet.ForceSleep);
+            }
+        });
+    }
+
+    /// Runs every minute: gentle hunger and bedtime nudges.
+    void CareCheck()
+    {
+        if (!store.State.Hatched || chat.IsOpen || pet.Mode == Mode.Sleep) return;
+        if (Companion.IsHungry && !Companion.IsBedtime && (DateTime.Now - lastHungryNudge).TotalMinutes > 45)
+        {
+            lastHungryNudge = DateTime.Now;
+            pet.Say("배고파… 🍎 나 밥 줄래? (나를 오른쪽 클릭 → 밥 주기)", 6, speak: false);
+            return;
+        }
+        string today = Store.DayKey();
+        if (store.State.KidMode && DateTime.Now.Hour >= 21 && bedtimeNudgedDay != today)
+        {
+            bedtimeNudgedDay = today;
+            pet.Say($"{Companion.Friend}, 이제 잘 시간이야. 나도 잘게. 내일 또 놀자! 🌙", 7, speak: false);
+            PetForm.After(7000, pet.ForceSleep);
+        }
+    }
+
+    void Feed()
+    {
+        if (!store.State.Hatched) return;
+        pet.Wake();
+        if (!Companion.CanEat)
+        {
+            pet.Say("배불러~ 조금 있다가 먹을래!", 3);
+            chat.Append(ChatForm.Role.Dino, "배불러~ 조금 있다가 먹을래!");
+            return;
+        }
+        pet.Feed();
+    }
+
+    void AfterEating()
+    {
+        store.Update(s => s.LastFedAt = DateTime.UtcNow);
+        string line = Pick($"냠냠! 맛있다! 고마워 {Companion.Friend}! 🍎", "와작와작~ 배부르다!", "사과 최고야! 힘이 난다!");
+        pet.Say(line, 3.5);
+        if (chat.IsOpen) chat.Append(ChatForm.Role.Dino, line);
+        Grew(Companion.AddBond(Companion.Reason.Feed));
+    }
+
+    void Grew(Companion.Stage stage)
+    {
+        chat.RefreshHeader();
+        if (stage == null) return;
+        pet.Celebrate();
+        pet.Jump(220);
+        string extra = stage.Level == 1 ? "목도리가 생겼어!" : stage.Level == 2 ? "날개가 돋았어!" : "왕관을 받았어!";
+        string msg = $"{Companion.Friend} 덕분에 나 자랐어! 이제 {stage.Name}야! {extra}";
+        PetForm.After(600, () =>
+        {
+            pet.Say(msg, 6);
+            if (chat.IsOpen) chat.Append(ChatForm.Role.System, "🎉 " + msg);
+        });
+    }
+
+    // MARK: Chat
+
+    void ToggleChat()
+    {
+        if (!store.State.Hatched) return;
+        if (chat.IsOpen) chat.CloseChat();
+        else OpenChat();
+    }
+
+    void OpenChat()
+    {
+        if (!store.State.Hatched) { pet.Say("아직 알 속이에요… 톡톡 두드려 주세요!"); return; }
+        pet.Wake();
+        pet.StayStill = true;
+        pet.Bubble.Hide();
+        chat.RefreshHeader();
+        chat.OpenNear(pet.SpriteRect);
+        if (store.State.FriendName == null)
+        {
+            if (!askingName)
+            {
+                askingName = true;
+                DinoSays($"안녕! 나는 {store.State.Name}야. 알에서 막 나왔어! 너는 이름이 뭐야?");
+            }
+        }
+        else if (chat.IsEmpty)
+        {
+            DinoSays(store.State.KidMode
+                ? $"{Companion.Friend}! 오늘은 뭐 하고 놀까? 아래 버튼을 눌러도 좋아!"
+                : "안녕! 무엇을 도와줄까? 명령 실행이나 앱 열기도 할 수 있어. 실행 전에는 꼭 허락받을게.");
+        }
+    }
+
+    void DinoSays(string text)
+    {
+        chat.Append(ChatForm.Role.Dino, text);
+        pet.TalkingUntil = DateTime.Now.AddSeconds(Math.Min(4, 0.8 + text.Length / 40.0));
+        Speaker.Speak(text);
+    }
+
+    void Send(string text)
+    {
+        if (askingName)
+        {
+            string name = Companion.ExtractName(text);
+            if (name.Length == 0) { DinoSays("음… 다시 한 번 알려 줄래?"); return; }
+            askingName = false;
+            store.Update(s => s.FriendName = name);
+            brain.Reset();                       // new persona knows the name
+            pet.Jump(200);
+            pet.Emote = Emote.Heart;
+            PetForm.After(2000, () => { if (pet.Emote == Emote.Heart) pet.Emote = Emote.None; });
+            DinoSays($"{name}! 멋진 이름이다! 이제 우리는 친구야 🦖 나랑 이야기하고, 퀴즈도 하고, 밥도 같이 먹자!");
+            chat.RefreshHeader();
+            return;
+        }
+        Grew(Companion.AddBond(Companion.Reason.Chat));
+        pet.Emote = Emote.Think;
+        chat.SetBusy(true);
+        Speaker.Stop();
+        brain.Send(text);
+    }
+
+    void Chip(int i)
+    {
+        if (askingName) { DinoSays("먼저 네 이름을 알려 줘!"); return; }
+        if (i == 3) { Feed(); return; }
+        string[] prompts =
+        {
+            "나한테 짧고 재미있는 이야기 하나 들려줘. 이야기 중간에 내가 고를 수 있는 선택지를 하나 줘.",
+            "나한테 맞는 쉬운 퀴즈 하나 내줘. 답은 내가 말한 다음에 알려줘.",
+            "끝말잇기 하자! 네가 먼저 시작해.",
+        };
+        if (i >= prompts.Length) return;
+        if (chat.IsOpen && brain.Busy) return;
+        chat.Append(ChatForm.Role.Me, ChatForm.Chips[i]);
+        Send(prompts[i]);
+    }
+
+    void Handle(Brain.Event e)
+    {
+        switch (e)
+        {
+            case Brain.Text t:
+                chat.Append(ChatForm.Role.Dino, t.Value);
+                pet.TalkingUntil = DateTime.Now.AddSeconds(Math.Min(4, 0.8 + t.Value.Length / 40.0));
+                Speaker.Speak(t.Value);
+                if (!chat.IsOpen) pet.Say(t.Value.Length > 140 ? t.Value[..140] : t.Value, 6, speak: false);
+                break;
+            case Brain.Tool tool:
+                chat.Append(ChatForm.Role.Tool, $"{tool.Name}: {Trunc(tool.Summary, 200)}");
+                break;
+            case Brain.ToolError err:
+                chat.Append(ChatForm.Role.Error, err.Message);
+                break;
+            case Brain.Permission p:
+                pending = (p.RequestId, p.ToolName, p.Input);
+                pet.Emote = Emote.Bang;
+                Sfx.Play("ping");
+                if (!chat.IsOpen) OpenChat();
+                chat.ShowApproval(p.ToolName, Trunc(p.Summary, 400));
+                break;
+            case Brain.Done d:
+                chat.SetBusy(false);
+                chat.HideApproval();
+                pending = null;
+                if (d.IsError && !string.IsNullOrEmpty(d.Message)) chat.Append(ChatForm.Role.Error, d.Message);
+                pet.Emote = d.IsError ? Emote.None : Emote.Heart;
+                PetForm.After(2500, () => { if (pet.Emote == Emote.Heart) pet.Emote = Emote.None; });
+                break;
+            case Brain.Failed f:
+                chat.SetBusy(false);
+                chat.HideApproval();
+                pending = null;
+                pet.Emote = Emote.None;
+                if (!chat.IsOpen) OpenChat();
+                chat.Append(ChatForm.Role.Error, f.Message);
+                break;
+        }
+    }
+
+    static string Trunc(string s, int n) => s == null ? "" : s.Length > n ? s[..n] : s;
+
+    void AnswerPermission(bool allow, bool always)
+    {
+        if (pending is not { } p) return;
+        var (id, tool, input) = p;
+        pending = null;
+        chat.HideApproval();
+        if (always) brain.SessionAllowed.Add(tool);
+        brain.Respond(id, allow, input);
+        pet.Emote = Emote.Think;
+        chat.Append(ChatForm.Role.System, allow ? "→ 허용했어" + (always ? $" (이 대화 동안 {tool} 항상 허용)" : "") : "→ 거부했어");
+    }
+
+    // MARK: Menu
+
+    ContextMenuStrip BuildMenu()
+    {
+        var m = new ContextMenuStrip();
+        var s = store.State;
+        string title = s.Hatched ? $"🦖 {s.Name} · {Companion.Current.Name} {Companion.HeartsText}" : "🥚 아직 알 속";
+        m.Items.Add(new ToolStripMenuItem(title) { Enabled = false });
+        if (s.Hatched)
+            m.Items.Add(new ToolStripMenuItem($"   함께한 지 {store.AgeDays + 1}일째" + (s.FriendName != null ? $" · 친구 {s.FriendName}" : "")) { Enabled = false });
+        m.Items.Add(new ToolStripSeparator());
+        m.Items.Add(Item("이야기하기", OpenChat));
+        m.Items.Add(Item("🍎 밥 주기", Feed));
+        m.Items.Add(Item("여기로 와!", pet.ComeHere));
+        m.Items.Add(Item("재우기 / 깨우기", () =>
+        {
+            if (pet.Mode == Mode.Sleep) pet.Wake();
+            else { pet.Say("Zzz… 잘 자!", 2); pet.ForceSleep(); }
+        }));
+        m.Items.Add(new ToolStripSeparator());
+
+        var size = new ToolStripMenuItem("크기");
+        foreach (var (label, v) in new[] { ("작게", 3), ("보통", 4), ("크게", 6) })
+        {
+            int val = v;
+            size.DropDownItems.Add(Item(label, () => { store.Update(x => x.Scale = val); pet.Resized(); }, s.Scale == v));
+        }
+        m.Items.Add(size);
+
+        var voice = new ToolStripMenuItem("목소리");
+        voice.DropDownItems.Add(Item("소리 내어 읽기", () => { store.Update(x => x.Voice = !x.Voice); if (!store.State.Voice) Speaker.Stop(); }, s.Voice));
+        var voices = Speaker.Voices();
+        if (voices.Count > 0) voice.DropDownItems.Add(new ToolStripSeparator());
+        foreach (var v in voices)
+        {
+            string name = v;
+            bool on = s.VoiceName == v || (string.IsNullOrEmpty(s.VoiceName) && v == voices[0]);
+            voice.DropDownItems.Add(Item(v, () =>
+            {
+                store.Update(x => { x.VoiceName = name; x.Voice = true; });
+                Speaker.Speak($"안녕! 나는 {store.State.Name}야.");
+            }, on));
+        }
+        m.Items.Add(voice);
+        m.Items.Add(Item("효과음", () => store.Update(x => x.Sound = !x.Sound), s.Sound));
+        m.Items.Add(new ToolStripSeparator());
+        m.Items.Add(Item(s.KidMode ? "👨‍👩‍👧 보호자 모드 켜기 (PC 제어)…" : "🧒 어린이 모드로 돌아가기", ToggleMode));
+        m.Items.Add(Item("이름 바꾸기…", Rename));
+        m.Items.Add(Item("알부터 다시 시작…", ResetEgg));
+        m.Items.Add(new ToolStripSeparator());
+        m.Items.Add(Item("종료", ExitThread));
+        return m;
+    }
+
+    static ToolStripMenuItem Item(string text, Action a, bool check = false)
+    {
+        var it = new ToolStripMenuItem(text) { Checked = check };
+        it.Click += (_, _) => a();
+        return it;
+    }
+
+    /// Kid mode = chat only. Parent mode (behind a simple parent gate) lets the dinosaur run commands, with approval cards.
+    void ToggleMode()
+    {
+        if (!store.State.KidMode)
+        {
+            store.Update(s => s.KidMode = true);
+            brain.Reset();
+            chat.RefreshHeader();
+            chat.Append(ChatForm.Role.System, "어린이 모드로 바뀌었어. 이제 대화만 할게.");
+            return;
+        }
+        int a = Rng.Next(12, 20), b = Rng.Next(3, 10);
+        string answer = Prompt.Ask("보호자 확인",
+            $"보호자 모드에서는 공룡이 명령 실행과 앱 조작을 할 수 있어요 (실행 전마다 허용 여부를 물어봐요).\n\n{a} × {b} = ?", "");
+        if (answer == null) return;
+        if (!int.TryParse(answer.Trim(), out int got) || got != a * b)
+        {
+            pet.Say("앗, 보호자 확인이 틀렸어요!", 3, speak: false);
+            return;
+        }
+        store.Update(s => s.KidMode = false);
+        brain.Reset();
+        chat.RefreshHeader();
+        chat.Append(ChatForm.Role.System, "보호자 모드: PC 제어가 켜졌어요. 실행 전마다 허용 카드가 떠요.");
+    }
+
+    void Rename()
+    {
+        string name = Prompt.Ask("공룡 이름 짓기", "새 이름은 다음 대화부터 기억해요.", store.State.Name)?.Trim();
+        if (string.IsNullOrEmpty(name)) return;
+        store.Update(s => s.Name = name);
+        brain.Reset();
+        chat.RefreshHeader();
+        pet.Say($"이제 내 이름은 {name}야!", 3);
+    }
+
+    void ResetEgg()
+    {
+        var r = MessageBox.Show("공룡이 다시 알로 돌아가고 친구 이름, 우정, 대화 기록이 초기화돼요.", "알부터 다시 시작할까요?",
+            MessageBoxButtons.OKCancel, MessageBoxIcon.Question);
+        if (r != DialogResult.OK) return;
+        brain.Reset();
+        chat.CloseChat();
+        chat.ClearTranscript();
+        store.Update(s => { s.Hatched = false; s.BornAt = null; s.FriendName = null; s.Bond = 0; s.LastFedAt = null; });
+        askingName = false;
+        pet.StayStill = false;
+        pet.ResetToEgg();
+    }
+}
+
+/// Tiny text-input dialog.
+static class Prompt
+{
+    public static string Ask(string title, string message, string value)
+    {
+        using var f = new Form
+        {
+            Text = title, FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterScreen,
+            MinimizeBox = false, MaximizeBox = false, TopMost = true, AutoScaleMode = AutoScaleMode.Dpi,
+            AutoScaleDimensions = new SizeF(96, 96), ClientSize = new Size(360, 170), Font = new Font("Malgun Gothic", 10f),
+        };
+        var label = new Label { Text = message, Left = 14, Top = 12, Width = 332, Height = 80 };
+        var box = new TextBox { Text = value, Left = 14, Top = 96, Width = 332 };
+        var ok = new Button { Text = "확인", DialogResult = DialogResult.OK, Left = 186, Top = 130, Width = 76 };
+        var cancel = new Button { Text = "취소", DialogResult = DialogResult.Cancel, Left = 270, Top = 130, Width = 76 };
+        f.Controls.AddRange(new Control[] { label, box, ok, cancel });
+        f.AcceptButton = ok; f.CancelButton = cancel;
+        f.Shown += (_, _) => box.Focus();
+        return f.ShowDialog() == DialogResult.OK ? box.Text : null;
+    }
+}

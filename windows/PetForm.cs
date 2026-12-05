@@ -1,0 +1,512 @@
+using System.Drawing;
+
+namespace DinoPet;
+
+public enum Mode { Egg, Hatching, Idle, Walk, Sleep, Drag, Air, Eat, Climb }
+public enum Emote { None, Think, Bang, Heart, Sleep }
+
+/// The transparent always-on-top window the dinosaur lives in, plus its behaviour.
+/// Coordinates are screen pixels, y grows downward. Velocities: vy > 0 means up.
+public sealed class PetForm : Form
+{
+    // Canvas in sprite units: the 24x24 sprite sits at (4, 6), leaving room above for emotes.
+    const int CanvasW = 32, CanvasH = 30;
+    const double SpriteX = 4, SpriteY = 6;
+
+    public readonly BubbleForm Bubble = new();
+    public Action OnPetClick, OnPetted, OnAte, OnHatched, OnMoved;
+    public Func<ContextMenuStrip> MenuProvider;
+
+    public Mode Mode { get; private set; } = Mode.Idle;
+    public Emote Emote = Emote.None;
+    public DateTime TalkingUntil = DateTime.MinValue;
+    public bool StayStill;
+
+    double px, py;              // window top-left (screen px)
+    double vx, vy;
+    bool facingRight = true;
+    double modeTime, idleFor = 3, walkTarget, clock;
+    bool climbAfterWalk, climbRight;
+    double climbTop;
+    DateTime lastInteraction = DateTime.Now;
+    double celebrateUntil, lastPet = -10;
+    int crack;
+    double eggTimer, wobbleUntil;
+    readonly System.Windows.Forms.Timer timer = new() { Interval = 33 };
+    readonly Random rng = new();
+
+    // mouse
+    Point downScreen; double downX, downY; bool mouseDown, dragging;
+    Point? lastMove; double strokeDistance;
+
+    public PetForm()
+    {
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.Manual;
+        TopMost = true;
+        Mode = Store.Shared.State.Hatched ? Mode.Idle : Mode.Egg;
+        timer.Tick += (_, _) => Tick(0.033);
+    }
+
+    protected override bool ShowWithoutActivation => true;
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            var cp = base.CreateParams;
+            cp.ExStyle |= Native.WS_EX_LAYERED | Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE | Native.WS_EX_TOPMOST;
+            return cp;
+        }
+    }
+
+    /// Screen pixels per sprite pixel (size setting × display scaling).
+    public int S => Math.Max(1, (int)Math.Round(Store.Shared.State.Scale * DeviceDpi / 96.0));
+
+    public void Start()
+    {
+        var wa = CurrentScreen().WorkingArea;
+        px = wa.Left + wa.Width / 2.0 - CanvasW * S / 2.0;
+        py = GroundY();
+        Show();
+        Render();
+        timer.Start();
+        if (Mode == Mode.Egg)
+            After(1000, () => Say("톡… 톡… 알이 움직여요. 살살 눌러 보세요!", 6));
+    }
+
+    public static void After(int ms, Action a)
+    {
+        var t = new System.Windows.Forms.Timer { Interval = Math.Max(1, ms) };
+        t.Tick += (_, _) => { t.Stop(); t.Dispose(); a(); };
+        t.Start();
+    }
+
+    Screen CurrentScreen() => Screen.FromPoint(new Point((int)(px + CanvasW * S / 2.0), (int)(py + CanvasH * S / 2.0)));
+
+    /// Window y while standing on the bottom of the work area (sprite feet row = canvas row 28).
+    double GroundY() => CurrentScreen().WorkingArea.Bottom - (CanvasH - 1) * S;
+    double FeetX => px + (SpriteX + 12) * S;
+
+    public Rectangle SpriteRect => new((int)(px + SpriteX * S), (int)(py + SpriteY * S), 24 * S, 24 * S);
+
+    public void Resized()
+    {
+        if (Mode != Mode.Drag && Mode != Mode.Air && Mode != Mode.Climb) py = GroundY();
+        Render();
+    }
+
+    // MARK: Speech
+
+    public void Say(string text, double seconds = 4, bool speak = true)
+    {
+        Bubble.ShowText(text, SpriteRect, seconds);
+        if (speak) Speaker.Speak(text);
+    }
+
+    public void Celebrate() { celebrateUntil = clock + 1.6; Sfx.Play("grow"); }
+
+    public void Petted()
+    {
+        if (!(Mode is Mode.Idle or Mode.Walk or Mode.Sleep) || clock - lastPet <= 3) return;
+        lastPet = clock;
+        lastInteraction = DateTime.Now;
+        if (Mode is Mode.Sleep or Mode.Walk) SetMode(Mode.Idle);
+        Emote = Emote.Heart;
+        After(1800, () => { if (Emote == Emote.Heart) Emote = Emote.None; });
+        OnPetted?.Invoke();
+    }
+
+    /// Drops an apple from above; the dinosaur munches it.
+    public void Feed()
+    {
+        if (Mode is Mode.Egg or Mode.Hatching or Mode.Eat) return;
+        lastInteraction = DateTime.Now;
+        facingRight = true;
+        vx = vy = 0;
+        py = GroundY();
+        SetMode(Mode.Eat);
+    }
+
+    // MARK: Interaction
+
+    public void Clicked()
+    {
+        lastInteraction = DateTime.Now;
+        switch (Mode)
+        {
+            case Mode.Egg:
+                crack++;
+                eggTimer = 0;
+                wobbleUntil = clock + 0.5;
+                if (crack >= 4) { SetMode(Mode.Hatching); Sfx.Play("hero"); }
+                break;
+            case Mode.Hatching: case Mode.Eat: break;
+            case Mode.Sleep:
+                SetMode(Mode.Idle);
+                Say("하암… 깼어!", 2);
+                OnPetClick?.Invoke();
+                break;
+            default:
+                if (Mode != Mode.Air) Jump(160);
+                OnPetClick?.Invoke();
+                break;
+        }
+    }
+
+    public void Jump(double v) { vy = v * S / 4; vx = 0; SetMode(Mode.Air); }
+    public void Wake() { if (Mode == Mode.Sleep) SetMode(Mode.Idle); lastInteraction = DateTime.Now; }
+    public void ForceSleep() { if (Mode is Mode.Idle or Mode.Walk) SetMode(Mode.Sleep); }
+
+    public void ResetToEgg()
+    {
+        crack = 0; eggTimer = 0;
+        SetMode(Mode.Egg);
+        py = GroundY();
+        Say("다시 알이 됐어요… 톡톡 두드려 주세요.", 5);
+    }
+
+    public void ComeHere()
+    {
+        var wa = Screen.FromPoint(Cursor.Position).WorkingArea;
+        px = wa.Left + wa.Width / 2.0 - CanvasW * S / 2.0;
+        py = wa.Top + wa.Height / 2.0;
+        vx = vy = 0;
+        if (Mode is not (Mode.Egg or Mode.Hatching)) SetMode(Mode.Air);
+    }
+
+    void SetMode(Mode m)
+    {
+        Mode = m;
+        modeTime = 0;
+        if (m == Mode.Idle) idleFor = 2 + rng.NextDouble() * 4;
+    }
+
+    // MARK: Mouse
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        if (e.Button == MouseButtons.Right)
+        {
+            var menu = MenuProvider?.Invoke();
+            menu?.Show(Cursor.Position);
+            return;
+        }
+        if (e.Button != MouseButtons.Left) return;
+        mouseDown = true; dragging = false;
+        downScreen = Cursor.Position; downX = px; downY = py;
+        Capture = true;
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        var p = Cursor.Position;
+        if (mouseDown)
+        {
+            int dx = p.X - downScreen.X, dy = p.Y - downScreen.Y;
+            if (!dragging && Math.Sqrt(dx * dx + dy * dy) > 4 && Mode != Mode.Hatching)
+            {
+                dragging = true; lastInteraction = DateTime.Now; SetMode(Mode.Drag);
+            }
+            if (dragging && Mode == Mode.Drag) { px = downX + dx; py = downY + dy; Render(); OnMoved?.Invoke(); }
+            return;
+        }
+        // moving the mouse back and forth over the dinosaur = petting
+        if (lastMove is Point lm) strokeDistance += Math.Sqrt(Math.Pow(p.X - lm.X, 2) + Math.Pow(p.Y - lm.Y, 2));
+        lastMove = p;
+        if (strokeDistance > 260 * DeviceDpi / 96.0) { strokeDistance = 0; Petted(); }
+    }
+
+    protected override void OnMouseLeave(EventArgs e) { lastMove = null; strokeDistance = 0; }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        if (e.Button != MouseButtons.Left || !mouseDown) return;
+        mouseDown = false;
+        Capture = false;
+        if (dragging) { if (Mode == Mode.Drag) { vx = vy = 0; SetMode(Mode.Air); } }
+        else Clicked();
+        dragging = false;
+    }
+
+    // MARK: Simulation
+
+    void Tick(double dt)
+    {
+        clock += dt;
+        modeTime += dt;
+        int s = S;
+        var wa = CurrentScreen().WorkingArea;
+        double W = CanvasW * s;
+
+        switch (Mode)
+        {
+            case Mode.Egg:
+                eggTimer += dt;
+                if (eggTimer > 12)
+                {
+                    eggTimer = 0; crack++; wobbleUntil = clock + 0.6;
+                    if (crack >= 4) { SetMode(Mode.Hatching); Sfx.Play("hero"); }
+                }
+                if ((int)(clock * 10) % 40 == 0 && wobbleUntil < clock) wobbleUntil = clock + 0.45;
+                break;
+
+            case Mode.Hatching:
+                if (modeTime > 3.6)
+                {
+                    Store.Shared.Update(st => { st.Hatched = true; st.BornAt = DateTime.UtcNow; });
+                    SetMode(Mode.Idle);
+                    Jump(200);
+                    Say($"안녕! 나는 {Store.Shared.State.Name}야 🦖\n나를 눌러서 말 걸어 줘!", 8);
+                    OnHatched?.Invoke();
+                }
+                break;
+
+            case Mode.Eat:
+                if (modeTime > 2.8) { SetMode(Mode.Idle); OnAte?.Invoke(); }
+                break;
+
+            case Mode.Idle:
+                if (StayStill) { modeTime = 0; break; }
+                if ((DateTime.Now - lastInteraction).TotalSeconds > 120 && Emote == Emote.None) { SetMode(Mode.Sleep); break; }
+                if (modeTime > idleFor)
+                {
+                    double r = rng.NextDouble();
+                    if (r < 0.12 && DateTime.Now > TalkingUntil)
+                    {
+                        // walk to the nearer screen edge and climb the wall
+                        climbRight = FeetX > wa.Left + wa.Width / 2.0;
+                        walkTarget = climbRight ? wa.Right - (SpriteX + 24) * s : wa.Left - SpriteX * s;
+                        facingRight = climbRight;
+                        climbAfterWalk = true;
+                        SetMode(Mode.Walk);
+                    }
+                    else if (r < 0.6)
+                    {
+                        double minX = wa.Left - SpriteX * s, maxX = wa.Right - W + SpriteX * s;
+                        walkTarget = minX + rng.NextDouble() * (maxX - minX);
+                        facingRight = walkTarget > px;
+                        SetMode(Mode.Walk);
+                    }
+                    else
+                    {
+                        if (rng.NextDouble() < 0.3) facingRight = !facingRight;
+                        SetMode(Mode.Idle);
+                    }
+                }
+                break;
+
+            case Mode.Walk:
+                if (StayStill) { climbAfterWalk = false; SetMode(Mode.Idle); break; }
+                double step = 9 * s * dt;
+                if (Math.Abs(walkTarget - px) <= step)
+                {
+                    px = walkTarget;
+                    if (climbAfterWalk)
+                    {
+                        climbAfterWalk = false;
+                        climbTop = py - (0.25 + rng.NextDouble() * 0.4) * wa.Height;
+                        SetMode(Mode.Climb);
+                    }
+                    else SetMode(Mode.Idle);
+                }
+                else px += walkTarget > px ? step : -step;
+                break;
+
+            case Mode.Climb:
+                if (StayStill) break;
+                if (py > climbTop) { py = Math.Max(climbTop, py - 10 * s * dt); modeTime = 0; }
+                else if (modeTime > 2.2)
+                {
+                    vx = (climbRight ? -1 : 1) * 110.0 * s / 4;
+                    vy = 140.0 * s / 4;
+                    facingRight = !climbRight;
+                    SetMode(Mode.Air);
+                }
+                break;
+
+            case Mode.Sleep:
+                if (Emote != Emote.None && Emote != Emote.Sleep) SetMode(Mode.Idle);
+                break;
+
+            case Mode.Drag:
+                break;
+
+            case Mode.Air:
+                vy -= 900.0 * s / 4 * dt;
+                py -= vy * dt;
+                px += vx * dt;
+                if (vx != 0) facingRight = vx > 0;
+                double ground = GroundY();
+                if (vy <= 0 && py >= ground)
+                {
+                    py = ground;
+                    vx = 0;
+                    if (vy < -260.0 * s / 4) vy = -vy * 0.3;      // bounce
+                    else { vy = 0; SetMode(Mode.Idle); }
+                }
+                break;
+        }
+
+        // keep on screen
+        double minPx = wa.Left - SpriteX * s, maxPx = wa.Right - W + SpriteX * s;
+        if (Mode != Mode.Drag) px = Math.Max(minPx, Math.Min(px, maxPx));
+        if (Mode is not (Mode.Drag or Mode.Air or Mode.Climb)) py = GroundY();
+        if (Mode != Mode.Drag && py < wa.Top - SpriteY * s) { py = wa.Top - SpriteY * s; if (vy > 0) vy = 0; }
+
+        Render();
+        if (Bubble.Visible) Bubble.Follow(SpriteRect);
+        OnMoved?.Invoke();
+    }
+
+    Point lastOrigin;
+    void Render()
+    {
+        if (!IsHandleCreated) return;
+        using var bmp = Sprite.RenderLayers(Layers(), CanvasW, CanvasH, S);
+        var origin = new Point((int)Math.Round(px), (int)Math.Round(py));
+        Native.SetLayered(Handle, bmp, origin);
+        lastOrigin = origin;
+    }
+
+    // MARK: Rendering
+
+    int StageLevel => Companion.Current.Level;
+
+    List<Layer> Layers()
+    {
+        var o = new List<Layer>();
+        double t = clock;
+        switch (Mode)
+        {
+            case Mode.Egg:
+            {
+                double wob = clock < wobbleUntil ? ((int)(t * 14) % 2 == 0 ? -1 : 1) : 0;
+                o.Add(new Layer(Sprites.CrackedEgg(crack), SpriteX + wob, SpriteY));
+                break;
+            }
+            case Mode.Hatching:
+            {
+                double m = modeTime;
+                if (m < 1.0)
+                {
+                    double wob = (int)(t * 22) % 2 == 0 ? -1 : 1;
+                    o.Add(new Layer(Sprites.CrackedEgg(3), SpriteX + wob, SpriteY));
+                }
+                else if (m < 1.25)
+                {
+                    o.Add(new Layer(Sprites.CrackedEgg(3), SpriteX, SpriteY));
+                    o.AddRange(Sparkles(m - 1.0));
+                }
+                else if (m < 2.9)
+                {
+                    double k = (m - 1.25) / 1.65;
+                    o.Add(new Layer((int)(m * 3) % 4 == 0 ? Sprites.DinoBlink : Sprites.Dino, SpriteX, SpriteY + 3));
+                    o.Add(new Layer(Sprites.EggBottom, SpriteX, SpriteY));
+                    o.Add(new Layer(Sprites.EggTop, SpriteX - k * 9, SpriteY - k * 14, false, Math.Max(0, 1 - k * 1.1)));
+                    if (m < 1.6) o.AddRange(Sparkles(m - 1.0));
+                }
+                else
+                {
+                    double k = Math.Min(1, (m - 2.9) / 0.6);
+                    o.Add(new Layer(Sprites.DinoHappy, SpriteX, SpriteY + 3 * (1 - k)));
+                    o.Add(new Layer(Sprites.EggBottomLeft, SpriteX - k * 6, SpriteY + k * 2, false, 1 - k));
+                    o.Add(new Layer(Sprites.EggBottomRight, SpriteX + k * 6, SpriteY + k * 2, false, 1 - k));
+                }
+                return o;
+            }
+            case Mode.Eat:
+            {
+                double m = modeTime;
+                double mouthX = SpriteX + 19, mouthY = SpriteY + 6;
+                if (m < 0.7)
+                {
+                    double k = m / 0.7;
+                    o.Add(new Layer(Sprites.Dressed(Sprites.DinoTalk, StageLevel), SpriteX, SpriteY));
+                    o.Add(new Layer(Sprites.Apple, mouthX, -9 + (mouthY + 9) * k));
+                }
+                else
+                {
+                    bool chew = (int)(m * 6) % 2 == 0;
+                    var b = chew ? Sprites.DinoTalk : Sprites.DinoHappy;
+                    o.Add(new Layer(Sprites.Dressed(b, StageLevel), SpriteX, SpriteY + (chew ? 0 : 1)));
+                    double eaten = Math.Min(1, (m - 0.7) / 1.6);
+                    int rows = (int)(Sprites.Apple.H * eaten);
+                    var left = Sprites.Apple.Filtered((x, _) => x >= rows);
+                    if (eaten < 1) o.Add(new Layer(left, mouthX, mouthY));
+                    if (m > 2.3) o.Add(new Layer(Sprites.Heart, SpriteX + 18, 0 - (m - 2.3) * 4));
+                }
+                return o;
+            }
+            case Mode.Climb:
+            {
+                bool moving = py > climbTop;
+                var b = moving && (int)(t * 6) % 2 == 0 ? Sprites.DinoWalk : (moving ? Sprites.Dino : Sprites.DinoHappy);
+                var g = Sprites.Dressed(b, StageLevel).RotatedCCW();
+                o.Add(new Layer(g, SpriteX, SpriteY, !climbRight));
+                break;
+            }
+            default:
+                o.Add(new Layer(Sprites.Dressed(DinoFrame(), StageLevel), SpriteX, SpriteY + Bob(), !facingRight));
+                break;
+        }
+        o.AddRange(EmoteLayers());
+        if (clock < celebrateUntil) o.AddRange(Sparkles(1.0 - (celebrateUntil - clock) / 1.6 * 0.8));
+        return o;
+    }
+
+    Grid DinoFrame()
+    {
+        double t = clock;
+        switch (Mode)
+        {
+            case Mode.Sleep: return Sprites.DinoSleep;
+            case Mode.Walk: return (int)(t * 6) % 2 == 0 ? Sprites.DinoWalk : Sprites.Dino;
+            case Mode.Air: case Mode.Drag: return Sprites.DinoHappy;
+            default:
+                if (DateTime.Now < TalkingUntil) return (int)(t * 6) % 2 == 0 ? Sprites.DinoTalk : Sprites.Dino;
+                if (Emote == Emote.Heart) return Sprites.DinoHappy;
+                return t % 3.7 < 0.15 ? Sprites.DinoBlink : Sprites.Dino;
+        }
+    }
+
+    double Bob() => Mode switch
+    {
+        Mode.Idle => (int)(clock * 2) % 2 == 0 ? 0 : 1,
+        Mode.Walk => (int)(clock * 6) % 2 == 0 ? 0 : -1,
+        Mode.Sleep => (int)(clock * 1.2) % 2 == 0 ? 0 : 1,
+        _ => 0,
+    };
+
+    IEnumerable<Layer> EmoteLayers()
+    {
+        double ex = facingRight ? 24.0 : 2.0;
+        var e = Mode == Mode.Sleep ? Emote.Sleep : Emote;
+        switch (e)
+        {
+            case Emote.Sleep:
+                double p = clock % 2.0 / 2.0;
+                return new[]
+                {
+                    new Layer(Sprites.Z, ex, 5 - p * 4, false, 1 - p * 0.6),
+                    new Layer(Sprites.ZSmall, ex - (facingRight ? 3 : -4), 8 - p * 2, false, 0.8),
+                };
+            case Emote.Think:
+                int n = (int)(clock * 3) % 4;
+                return Enumerable.Range(0, n).Select(i => new Layer(Sprites.Dot, ex - 4 + i * 4, 2)).ToArray();
+            case Emote.Bang:
+                return new[] { new Layer(Sprites.Bang, ex + 1, (int)(clock * 4) % 2 == 0 ? 0 : 1) };
+            case Emote.Heart:
+                return new[] { new Layer(Sprites.Heart, ex - 1, 1 - clock % 1 * 2) };
+            default:
+                return Array.Empty<Layer>();
+        }
+    }
+
+    IEnumerable<Layer> Sparkles(double phase)
+    {
+        double r = 4 + phase * 30;
+        var pts = new[] { (-1.0, -0.6), (1.0, -0.8), (-1.1, 0.5), (1.1, 0.4), (0.0, -1.2) };
+        return pts.Select(q => new Layer(Sprites.Sparkle, SpriteX + 10 + q.Item1 * r, SpriteY + 10 + q.Item2 * r, false, Math.Max(0, 1 - phase * 1.2)));
+    }
+}

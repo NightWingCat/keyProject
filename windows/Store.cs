@@ -1,0 +1,72 @@
+using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace DinoPet;
+
+public sealed class PetState
+{
+    public bool Hatched { get; set; }
+    public string Name { get; set; } = "디노";
+    public DateTime? BornAt { get; set; }
+    public int Scale { get; set; } = 4;
+    public bool Sound { get; set; } = true;
+    public string SessionId { get; set; }
+
+    // companion
+    public string FriendName { get; set; }
+    public int Bond { get; set; }
+    public DateTime? LastFedAt { get; set; }
+    public bool KidMode { get; set; } = true;
+    public bool Voice { get; set; } = true;
+    public string VoiceName { get; set; } = "";
+    public string BondDay { get; set; } = "";
+    public int PetToday { get; set; }
+    public int ChatBondToday { get; set; }
+    public string LastVisitDay { get; set; } = "";
+}
+
+/// Saves the pet to %APPDATA%\DinoPet\state.json (same keys as the macOS state file).
+public sealed class Store
+{
+    public static readonly Store Shared = new();
+
+    static readonly JsonSerializerOptions Opts = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        WriteIndented = true,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    };
+
+    public readonly string Dir;
+    readonly string file;
+    public PetState State { get; private set; }
+
+    Store()
+    {
+        Dir = Environment.GetEnvironmentVariable("DINOPET_STATE_DIR")
+              ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "DinoPet");
+        Directory.CreateDirectory(Dir);
+        file = Path.Combine(Dir, "state.json");
+        try { State = JsonSerializer.Deserialize<PetState>(File.ReadAllText(file), Opts) ?? new PetState(); }
+        catch { State = new PetState(); }
+    }
+
+    /// Change the state and save it.
+    public void Update(Action<PetState> edit) { edit(State); Save(); }
+
+    public void Save()
+    {
+        try
+        {
+            var tmp = file + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(State, Opts));
+            File.Move(tmp, file, true);
+        }
+        catch { }
+    }
+
+    public int AgeDays => State.BornAt is DateTime b ? Math.Max(0, (DateTime.Today - b.ToLocalTime().Date).Days) : 0;
+
+    public static string DayKey(DateTime? d = null) => (d ?? DateTime.Now).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+}

@@ -2,3 +2,6 @@ build/
 .DS_Store
 .firebase/
 node_modules/
+windows/bin/
+windows/obj/
+windows/dist/*.pdb
