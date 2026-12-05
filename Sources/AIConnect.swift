@@ -33,6 +33,7 @@ enum AIConnect {
 
     /// Checks in the background; `completion` runs on the main queue.
     static func check(_ completion: @escaping (AIStatus) -> Void) {
+        if Adapter.active != nil { completion(.ok); return }          // the user's own external AI
         DispatchQueue.global().async {
             let st: AIStatus
             if let claude = Brain.findClaude() {

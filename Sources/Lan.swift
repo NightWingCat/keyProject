@@ -16,6 +16,14 @@ enum LanCrypto {
 
     static func fingerprint(_ pub: Data) -> String { SHA256.hash(data: pub).prefix(8).map { String(format: "%02x", $0) }.joined() }
     static func signedPart(_ eph: Data) -> Data { Data("dinopet-hs-v1".utf8) + eph }
+    /// What an "unpair" message signs: both fingerprints, so it can't be replayed to someone else.
+    static func unpairPart(from: String, to: String) -> Data { Data("dinopet-unpair-v1|\(from)|\(to)".utf8) }
+
+    static func verify(pub: Data, _ data: Data, sig: Data) -> Bool {
+        guard let pk = try? P256.Signing.PublicKey(x963Representation: pub),
+              let s = try? P256.Signing.ECDSASignature(rawRepresentation: sig) else { return false }
+        return pk.isValidSignature(s, for: data)
+    }
 
     static func deriveKey(myEph: P256.KeyAgreement.PrivateKey, theirEph: Data) throws -> SymmetricKey {
         let their = try P256.KeyAgreement.PublicKey(x963Representation: theirEph)
@@ -62,6 +70,11 @@ struct LanIdentity {
     let signing: P256.Signing.PrivateKey
     var publicKey: Data { signing.publicKey.x963Representation }
     var id: String { LanCrypto.fingerprint(publicKey) }
+
+    /// Local-only key for the offline message queue (derived from the identity key, never sent anywhere).
+    var outboxKey: SymmetricKey { SymmetricKey(data: SHA256.hash(data: Data("dinopet-outbox-v1".utf8) + signing.rawRepresentation)) }
+
+    func signUnpair(to: String) -> Data? { try? signing.signature(for: LanCrypto.unpairPart(from: id, to: to)).rawRepresentation }
 
     /// Kept next to state.json (owner-only file), never inside it.
     static func loadOrCreate(dir: URL) -> LanIdentity {
@@ -299,7 +312,11 @@ final class Lan {
         case taskResult(From, id: String, text: String)
         case keyChanged(String)
         case lookUpdated(From)
+        case unpaired(From)                    // they cut the connection (or we found out they had)
+        case delivered(From, count: Int)       // queued messages reached them
     }
+
+    static let maxOutbox = 50
 
     let port: UInt16
     let identity: LanIdentity
@@ -446,7 +463,7 @@ final class Lan {
             seen[p.id] = p
             lock.unlock()
             if isNew { DispatchQueue.main.async { self.onPeers?() } }
-            DispatchQueue.main.async { self.pushLookIfNeeded(p) }
+            DispatchQueue.main.async { self.pushLookIfNeeded(p); self.sendPendingUnpair(p); self.flushOutbox(p) }
         }
     }
 
@@ -499,6 +516,14 @@ final class Lan {
         }
         guard isTrusted(s.peerId) else { _ = s.send(["type": "answer", "ok": false, "why": "not-paired"]); return }
         switch type {
+        case "unpair":
+            guard let sig = (m["sig"] as? String).flatMap({ Data(base64Encoded: $0) }), m["from"] as? String == s.peerId, m["to"] as? String == identity.id,
+                  LanCrypto.verify(pub: s.peerPub, LanCrypto.unpairPart(from: s.peerId, to: identity.id), sig: sig) else {
+                _ = s.send(["type": "answer", "ok": false, "why": "bad-signature"]); return
+            }
+            DispatchQueue.main.sync { self.forget(s.peerId) }
+            _ = s.send(["type": "answer", "ok": true])
+            main(.unpaired(from))
         case "chat":
             guard let t = m["text"] as? String, !t.isEmpty else { return }
             main(.chat(from, String(t.prefix(2000))))
@@ -570,10 +595,115 @@ final class Lan {
         }
     }
 
-    func unpair(_ id: String) {
+    /// Removes everything we keep about a friend: pinned key, look, queued messages, hidden flag. Main thread.
+    func forget(_ id: String) {
         Store.shared.state.lanPeers.removeAll { $0.id == id }
-        Store.shared.state.lanLooks[id] = nil          // forget their look too
+        Store.shared.state.lanLooks[id] = nil
+        Store.shared.state.lanOutbox[id] = nil
+        Store.shared.state.lanHidden.removeAll { $0 == id }
         sentLook[id] = nil
+    }
+
+    /// I cut the connection: forget them now and tell them (now if visible, otherwise the next time their beacon shows up).
+    func unpair(_ id: String) {
+        guard let rec = trusted.first(where: { $0.id == id }) else { return }
+        forget(id)
+        Store.shared.state.lanPendingUnpair.removeAll { $0.id == id }
+        Store.shared.state.lanPendingUnpair.append(rec)
+        if let p = find(id) { sendPendingUnpair(p) }
+    }
+
+    private var unpairing = Set<String>()
+
+    /// Main thread.
+    func sendPendingUnpair(_ p: Peer) {
+        guard running, let rec = Store.shared.state.lanPendingUnpair.first(where: { $0.id == p.id }), !unpairing.contains(p.id),
+              let sig = identity.signUnpair(to: p.id) else { return }
+        unpairing.insert(p.id)
+        work({ [weak self] ok, _ in
+            self?.unpairing.remove(p.id)
+            if ok { Store.shared.state.lanPendingUnpair.removeAll { $0.id == p.id } }
+        }) {
+            guard let s = self.connect(p, pin: rec.pub) else { return (false, "") }
+            defer { s.sock.close() }
+            guard s.send(["type": "unpair", "from": self.identity.id, "to": p.id, "sig": sig.base64EncodedString()]),
+                  let a = s.recvJSON() else { return (false, "") }
+            return (a["ok"] as? Bool == true || a["why"] as? String == "not-paired", "")   // either way they no longer trust us
+        }
+    }
+
+    /// A friend answered "not-paired": they cut us while we were away. Clean up on our side too.
+    private func dropped(_ p: Peer) -> (Bool, String) {
+        DispatchQueue.main.async {
+            guard self.isTrusted(p.id) else { return }
+            let name = self.trusted.first { $0.id == p.id }?.name ?? p.name
+            self.forget(p.id)
+            self.onIncoming?(.unpaired(From(id: p.id, name: name)))
+        }
+        return (false, "\(p.name)님과는 연결이 끊겨 있었어. 친구 목록에서 정리했어.")
+    }
+
+    // MARK: offline message queue (encrypted at rest, max 50 per friend)
+
+    static func sealOutbox(_ items: [String], key: SymmetricKey) -> String? {
+        guard let d = try? JSONSerialization.data(withJSONObject: items), let box = try? AES.GCM.seal(d, using: key) else { return nil }
+        return box.combined?.base64EncodedString()
+    }
+
+    static func openOutbox(_ s: String?, key: SymmetricKey) -> [String] {
+        guard let s, let d = Data(base64Encoded: s), let box = try? AES.GCM.SealedBox(combined: d),
+              let plain = try? AES.GCM.open(box, using: key),
+              let items = try? JSONSerialization.jsonObject(with: plain) as? [String] else { return [] }
+        return items
+    }
+
+    func outbox(_ id: String) -> [String] { Lan.openOutbox(Store.shared.state.lanOutbox[id], key: identity.outboxKey) }
+
+    /// Queues a message for an away friend. False when the queue is full.
+    func queue(_ id: String, _ text: String) -> Bool {
+        var items = outbox(id)
+        guard items.count < Lan.maxOutbox else { return false }
+        items.append(String(text.prefix(2000)))
+        Store.shared.state.lanOutbox[id] = Lan.sealOutbox(items, key: identity.outboxKey)
+        return true
+    }
+
+    /// Sends queued items in order until one fails; returns the ones still waiting.
+    static func drain(_ items: [String], send: (String) -> Bool) -> [String] {
+        var rest = items
+        while let first = rest.first, send(first) { rest.removeFirst() }
+        return rest
+    }
+
+    private var flushing = Set<String>()
+
+    /// Main thread: the friend is back — deliver what we queued.
+    func flushOutbox(_ p: Peer) {
+        guard running, isTrusted(p.id), !flushing.contains(p.id) else { return }
+        let items = outbox(p.id)
+        guard !items.isEmpty else { return }
+        flushing.insert(p.id)
+        var rest = items
+        work({ [weak self] _, _ in
+            guard let self else { return }
+            self.flushing.remove(p.id)
+            guard self.isTrusted(p.id) else { return }
+            // keep anything queued meanwhile
+            let now = self.outbox(p.id)
+            let left = rest + now.dropFirst(items.count)
+            Store.shared.state.lanOutbox[p.id] = left.isEmpty ? nil : Lan.sealOutbox(Array(left), key: self.identity.outboxKey)
+            let sent = items.count - rest.count
+            if sent > 0 { self.onIncoming?(.delivered(From(id: p.id, name: p.name), count: sent)) }
+        }) {
+            rest = Lan.drain(items) { text in
+                guard let s = self.connect(p, pairing: false) else { return false }
+                defer { s.sock.close() }
+                let a = s.send(["type": "chat", "text": text]) ? s.recvJSON() : nil
+                if a?["why"] as? String == "not-paired" { _ = self.dropped(p); return false }
+                return a?["ok"] as? Bool == true
+            }
+            return (true, "")
+        }
     }
 
     /// Main thread. Sends our look to a paired friend when it changed since the last delivery.
@@ -586,7 +716,9 @@ final class Lan {
         work({ [weak self] ok, _ in if !ok { self?.sentLook[p.id] = nil } }) {
             guard let s = self.connect(p, pairing: false) else { return (false, "") }
             defer { s.sock.close() }
-            return (s.send(["type": "look", "look": payload]) && s.recvJSON()?["ok"] as? Bool == true, "")
+            let a = s.send(["type": "look", "look": payload]) ? s.recvJSON() : nil
+            if a?["why"] as? String == "not-paired" { return self.dropped(p) }
+            return (a?["ok"] as? Bool == true, "")
         }
     }
 
@@ -596,12 +728,17 @@ final class Lan {
     // MARK: outgoing (completion on main: ok, friendly reason)
 
     private func connect(_ p: Peer, pairing: Bool) -> LanSession? {
+        if pairing { return connect(p, pin: nil) }
+        guard let known = trusted.first(where: { $0.id == p.id }) else { return nil }
+        return connect(p, pin: known.pub)
+    }
+
+    /// `pin` = the public key we expect (nil only while pairing).
+    private func connect(_ p: Peer, pin: String?) -> LanSession? {
         guard LanNet.allowed(p.ip), let sock = Sock.connect(ip: p.ip, port: p.port) else { return nil }
         let s = LanSession(sock: sock, initiator: true)
-        guard s.handshake(me: identity, name: displayName(), dino: dinoName()), s.peerId == p.id else { return nil }
-        if !pairing {
-            guard let known = trusted.first(where: { $0.id == p.id }), known.pub == s.peerPub.base64EncodedString() else { return nil }
-        }
+        guard s.handshake(me: identity, name: displayName(), dino: dinoName()), s.peerId == p.id else { sock.close(); return nil }
+        if let pin, pin != s.peerPub.base64EncodedString() { sock.close(); return nil }
         return s
     }
 
@@ -633,8 +770,9 @@ final class Lan {
         work(done) {
             guard let s = self.connect(p, pairing: false) else { return (false, Lan.unreachable) }
             defer { s.sock.close() }
-            guard s.send(["type": "chat", "text": String(text.prefix(2000))]), s.recvJSON()?["ok"] as? Bool == true else { return (false, "전하지 못했어.") }
-            return (true, "")
+            let a = s.send(["type": "chat", "text": String(text.prefix(2000))]) ? s.recvJSON() : nil
+            if a?["why"] as? String == "not-paired" { return self.dropped(p) }
+            return a?["ok"] as? Bool == true ? (true, "") : (false, "전하지 못했어.")
         }
     }
 
@@ -646,6 +784,7 @@ final class Lan {
             defer { s.sock.close() }
             s.sock.setTimeout(130)
             guard s.send(["type": "file-offer", "name": url.lastPathComponent, "size": data.count]), let a = s.recvJSON() else { return (false, "대답이 없었어.") }
+            if a["why"] as? String == "not-paired" { return self.dropped(p) }
             guard a["ok"] as? Bool == true else { return (false, a["why"] as? String == "too-big" ? "파일이 너무 커." : "\(p.name) 님이 이번엔 안 받았어.") }
             s.sock.setTimeout(30)
             var off = 0
@@ -666,6 +805,7 @@ final class Lan {
             defer { s.sock.close() }
             s.sock.setTimeout(130)
             guard s.send(["type": "task", "id": id, "text": String(text.prefix(Lan.maxText))]), let a = s.recvJSON() else { return (false, "대답이 없었어.") }
+            if a["why"] as? String == "not-paired" { return self.dropped(p) }
             return a["ok"] as? Bool == true ? (true, "") : (false, "\(p.name) 님이 이번엔 어렵대.")
         }
     }

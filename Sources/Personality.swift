@@ -149,6 +149,15 @@ enum Personality {
 enum OneShot {
     static func run(system: String, content: [[String: Any]], timeout: TimeInterval = 180, tools: [String] = [],
                     completion: @escaping (_ reply: String?, _ error: String?) -> Void) {
+        if let ad = Adapter.active {
+            if !tools.isEmpty { completion(nil, "웹에서 찾아보기는 Claude에 연결했을 때만 돼요."); return }
+            let (text, images) = Adapter.split(content)
+            if !images.isEmpty && !ad.supportsImages { completion(nil, "연결된 AI(\(ad.name))는 그림을 볼 수 없어요. 글로 설명해 줘!"); return }
+            let req = Adapter.request(system: system, messages: [["role": "user", "content": text]], images: images,
+                                      wantJson: system.contains("JSON"))
+            Adapter.run(ad, request: req, timeout: min(timeout, Adapter.timeout)) { r, e, _ in completion(r, e) }
+            return
+        }
         guard let claude = Brain.findClaude() else { completion(nil, "Claude Code(claude)를 찾을 수 없어요."); return }
         let msg: [String: Any] = ["type": "user", "message": ["role": "user", "content": content]]
         let p = Process()

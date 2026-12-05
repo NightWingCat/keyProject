@@ -15,7 +15,7 @@ public static class Updater
     public const string WinAsset = "DinoPet-win-x64.exe";
 
     public sealed record Release(string Version, string Notes, Dictionary<string, string> Assets);
-    public enum Failure { None, Network, NotFound, NoAsset, BadChecksum, Swap, NoWrite }
+    public enum Failure { None, Network, NotFound, NoReleases, NoAsset, BadChecksum, Swap, NoWrite }
 
     public static string Current => Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "0.0.0";
 
@@ -100,7 +100,15 @@ public static class Updater
             using var req = new HttpRequestMessage(HttpMethod.Get, $"https://api.github.com/repos/{Repo}/releases/latest");
             req.Headers.Accept.ParseAdd("application/vnd.github+json");
             using var resp = await Http.SendAsync(req);
-            if ((int)resp.StatusCode == 404) return (null, Failure.NotFound, "404");
+            if ((int)resp.StatusCode == 404)
+            {
+                // no published release yet (the repo itself answers) vs. a wrong/missing repo
+                using var repoReq = new HttpRequestMessage(HttpMethod.Get, $"https://api.github.com/repos/{Repo}");
+                repoReq.Headers.Accept.ParseAdd("application/vnd.github+json");
+                using var repoResp = await Http.SendAsync(repoReq);
+                int rc = (int)repoResp.StatusCode;
+                return (null, rc == 200 ? Failure.NoReleases : rc == 404 ? Failure.NotFound : Failure.Network, "HTTP " + rc);
+            }
             if (!resp.IsSuccessStatusCode) return (null, Failure.Network, "HTTP " + (int)resp.StatusCode);
             var rel = ParseRelease(await resp.Content.ReadAsStringAsync());
             if (rel == null) return (null, Failure.Network, "Release 정보를 읽지 못했어요.");
@@ -178,7 +186,8 @@ public static class Updater
 
     public static (string, string) Message(Failure f, string detail) => f switch
     {
-        Failure.NotFound => ("아직 올라온 업데이트가 없어요.", $"GitHub 저장소 {Repo}의 Release를 찾지 못했어요 (404)."),
+        Failure.NoReleases => ("아직 공개된 업데이트가 없어요. 지금 버전이 최신이에요 🦖", $"GitHub 저장소 {Repo}에 공개된 Release가 아직 없어요."),
+        Failure.NotFound => ("업데이트 저장소를 찾지 못했어요.", $"GitHub 저장소 {Repo}를 찾지 못했어요 (404)."),
         Failure.NoAsset => ("이번 버전에는 Windows용 파일이 없어요.", $"Release에 {WinAsset}와 SHA256SUMS가 있어야 해요."),
         Failure.BadChecksum => ("받은 파일이 이상해서 설치하지 않았어. 안전이 먼저야!", "SHA256이 SHA256SUMS와 달라요."),
         Failure.NoWrite => ("이 폴더에는 내가 직접 새 버전을 넣을 수 없어. 나를 바탕화면이나 내 문서 폴더로 옮겨 두면 다음부터 알아서 업데이트할게!", $"쓰기 권한이 없는 폴더예요: {detail}"),

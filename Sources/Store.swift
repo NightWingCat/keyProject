@@ -32,7 +32,14 @@ struct PetState: Codable {
     var lanPeers: [LanPeerRecord] = []          // paired dinos (pinned public keys)
     var lanLooks: [String: SharedLook] = [:]    // their looks, by peer id (never our own customLook)
     var lanShareLook = true
-    var lanVisits = true          // their dino visits my screen when a message arrives
+    var lanVisits = true          // paired friends' dinos stay on my desktop
+    var lanHidden: [String] = []                // friend dinos hidden on my screen only
+    var lanMaxShown = 3                         // at most this many friend dinos on screen
+    var lanOutbox: [String: String] = [:]       // peer id → encrypted queue of messages for when they're back
+    var lanPendingUnpair: [LanPeerRecord] = []  // "we cut the connection" still to be told
+    // external AI adapter (Claude stays the default)
+    var adapterHash: String?      // SHA-256 of the adapter.json the user approved
+    var adapterName: String?
     var activity = "normal"   // "calm" | "normal" | "lively"
     var personality = PersonalityState()
 
@@ -71,6 +78,12 @@ struct PetState: Codable {
         lanLooks = (try? c.decodeIfPresent([String: SharedLook].self, forKey: .lanLooks)) ?? d.lanLooks
         lanShareLook = try c.decodeIfPresent(Bool.self, forKey: .lanShareLook) ?? d.lanShareLook
         lanVisits = try c.decodeIfPresent(Bool.self, forKey: .lanVisits) ?? d.lanVisits
+        lanHidden = (try? c.decodeIfPresent([String].self, forKey: .lanHidden)) ?? d.lanHidden
+        lanMaxShown = (try? c.decodeIfPresent(Int.self, forKey: .lanMaxShown)) ?? d.lanMaxShown
+        lanOutbox = (try? c.decodeIfPresent([String: String].self, forKey: .lanOutbox)) ?? d.lanOutbox
+        lanPendingUnpair = (try? c.decodeIfPresent([LanPeerRecord].self, forKey: .lanPendingUnpair)) ?? d.lanPendingUnpair
+        adapterHash = try c.decodeIfPresent(String.self, forKey: .adapterHash)
+        adapterName = try c.decodeIfPresent(String.self, forKey: .adapterName)
         activity = try c.decodeIfPresent(String.self, forKey: .activity) ?? d.activity
         personality = (try? c.decodeIfPresent(PersonalityState.self, forKey: .personality)) ?? d.personality
     }

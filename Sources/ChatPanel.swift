@@ -48,6 +48,7 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
 
     private let W: CGFloat = 360, H: CGFloat = 470
     private var alwaysButton: FlatButton!
+    private let linkButton = NSButton(title: "", target: nil, action: nil)
     private var allowButton: FlatButton!
     private var denyButton: FlatButton!
     /// When set, the approval card is a 3-way choice (0 = apply, 1 = cancel, 2 = again) instead of a tool approval.
@@ -176,6 +177,11 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
         alwaysButton = FlatButton("이 대화에서 항상 허용", target: self, action: #selector(alwaysTapped), accent: hexColor(0x5A4A20))
         alwaysButton.frame = NSRect(x: 162, y: 8, width: W - 196, height: 28)
         approval.addSubview(allow); approval.addSubview(deny); approval.addSubview(alwaysButton)
+        linkButton.isBordered = false
+        linkButton.target = self
+        linkButton.action = #selector(linkTapped)
+        linkButton.isHidden = true
+        approval.addSubview(linkButton)
         bg.addSubview(approval)
 
         refreshHeader()
@@ -282,6 +288,7 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
         choiceMode = false
         approvalLabel.toolTip = nil
         alwaysButton.isHidden = false
+        linkButton.isHidden = true
         allowButton.setTitleText("허용"); denyButton.setTitleText("거부")
         approvalLabel.stringValue = "\(ChatPanel.friendly(tool)) 해도 될까?\n자세히: \(summary)"
         alwaysButton.setTitleText("이 대화에서 항상 허용")
@@ -289,13 +296,14 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
         layoutCard()
     }
 
-    func hideApproval() { approval.isHidden = true; choiceMode = false }
+    func hideApproval() { approval.isHidden = true; choiceMode = false; linkButton.isHidden = true }
 
     /// "이 모습으로 바꿀까?" [적용] [취소] [다시]
     func showChoice(_ text: String) {
         choiceMode = true
         approvalLabel.toolTip = nil
         alwaysButton.isHidden = false
+        linkButton.isHidden = true
         approvalLabel.stringValue = text
         allowButton.setTitleText("적용"); denyButton.setTitleText("취소"); alwaysButton.setTitleText("다시 그려 줘")
         approval.isHidden = false
@@ -308,8 +316,11 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
     }
 
     /// A 2–3 button choice card (index 0, 1, 2 → onChoice). `details` only as a tooltip.
-    func showCard(_ text: String, _ b0: String, _ b1: String, _ b2: String?, details: String? = nil) {
+    func showCard(_ text: String, _ b0: String, _ b1: String, _ b2: String?, details: String? = nil, link: String? = nil) {
         choiceMode = true
+        linkButton.isHidden = link == nil
+        linkButton.attributedTitle = NSAttributedString(string: link ?? "", attributes: [
+            .foregroundColor: hexColor(0x9CC8FF), .underlineStyle: NSUnderlineStyle.single.rawValue, .font: NSFont.systemFont(ofSize: 11)])
         approvalLabel.stringValue = text + (details == nil ? "" : "\nⓘ 자세히 보기: 여기에 마우스를 올려 봐")
         approvalLabel.toolTip = details
         allowButton.setTitleText(b0); denyButton.setTitleText(b1); alwaysButton.setTitleText(b2 ?? "")
@@ -329,13 +340,15 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
             rows[rows.count - 1].append(b)
             rowW += (rowW > 0 ? 6 : 0) + w
         }
-        let rowsH = CGFloat(rows.count) * 34
+        let linkH: CGFloat = linkButton.isHidden ? 0 : 20
+        let rowsH = CGFloat(rows.count) * 34 + linkH
+        if !linkButton.isHidden { linkButton.sizeToFit(); linkButton.frame.origin = NSPoint(x: 10, y: 6) }
         var textH = ceil(approvalLabel.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: inner, height: 10_000)).height ?? 40)
         let maxH = H * 0.6
         textH = min(textH, maxH - rowsH - 16)
         let cardH = textH + rowsH + 16
         approval.frame = NSRect(x: approval.frame.minX, y: 86, width: approval.frame.width, height: cardH)
-        var y: CGFloat = 8 + CGFloat(rows.count - 1) * 34
+        var y: CGFloat = 8 + linkH + CGFloat(rows.count - 1) * 34
         for row in rows {
             var x: CGFloat = 10
             for b in row { b.frame.origin = NSPoint(x: x, y: y); x += b.frame.width + 6 }
@@ -345,8 +358,8 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
     }
 
     // test hooks (DINOPET_DEMO)
-    var demoText: String { textView.string + (approval.isHidden ? "" : "\n[카드] " + approvalLabel.stringValue + " | " + allowButton.title + " / " + denyButton.title + " / " + alwaysButton.title) }
-    func demoChoose(_ i: Int) { [allowTapped, denyTapped, alwaysTapped][i]() }
+    var demoText: String { textView.string + (approval.isHidden ? "" : "\n[카드] " + approvalLabel.stringValue + " | " + allowButton.title + " / " + denyButton.title + " / " + alwaysButton.title + (linkButton.isHidden ? "" : " / (링크) " + linkButton.title)) }
+    func demoChoose(_ i: Int) { [allowTapped, denyTapped, alwaysTapped, linkTapped][i]() }
 
     // MARK: Actions
 
@@ -380,6 +393,7 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
     @objc private func allowTapped() { choose(0) { self.onApproval?(true, false) } }
     @objc private func denyTapped() { choose(1) { self.onApproval?(false, false) } }
     @objc private func alwaysTapped() { choose(2) { self.onApproval?(true, true) } }
+    @objc private func linkTapped() { choose(3) {} }
     private func choose(_ i: Int, approval: () -> Void) {
         let wasChoice = choiceMode
         hideApproval()

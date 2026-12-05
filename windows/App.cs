@@ -398,7 +398,12 @@ public sealed class App : ApplicationContext
                 ? new SharedLook { Look = store.State.CustomLook, Stage = Companion.Current.Level, Decor = store.State.ShowDecor, Dino = store.State.Name, Name = LanDisplayName }
                 : null,
             OnIncoming = LanIncoming,
+            OnPeers = SyncFriendDinos,
         };
+        friendTimer = new System.Windows.Forms.Timer { Interval = 2000 };
+        friendTimer.Tick += (_, _) => SyncFriendDinos();
+        friendTimer.Start();
+        PetForm.After(1500, SyncFriendDinos);
         if (store.State.LanEnabled && lan.Start() is string err)
         {
             store.Update(s => s.LanEnabled = false);
@@ -412,6 +417,88 @@ public sealed class App : ApplicationContext
         store.State.LanLooks != null && store.State.LanLooks.TryGetValue(id, out var l) && l != null ? l : new SharedLook { Decor = false };
 
     string FriendName(string id, string fallback) => store.State.LanPeers?.FirstOrDefault(p => p.Id == id)?.Name ?? fallback;
+
+    // friend dinos on my desktop
+
+    readonly Dictionary<string, FriendDino> friendDinos = new();
+    System.Windows.Forms.Timer friendTimer;
+
+    /// Paired friends always have a dino here (cached look); awake when they're on the network, asleep when away.
+    void SyncFriendDinos()
+    {
+        var s = store.State;
+        var want = s.Hatched ? FriendDinos.Shown((s.LanPeers ?? new()).Select(p => p.Id), s.LanHidden ?? new(), s.LanMaxShown, s.LanVisits) : new List<string>();
+        foreach (var id in friendDinos.Keys.Where(k => !want.Contains(k)).ToList())
+        {
+            var d = friendDinos[id];
+            friendDinos.Remove(id);
+            d.WalkAway(null, null);
+        }
+        foreach (var id in want)
+        {
+            string name = FriendName(id, "친구");
+            bool online = lan?.Find(id) != null;
+            if (friendDinos.TryGetValue(id, out var d)) { d.SetState(name, LookOf(id), online); continue; }
+            d = new FriendDino(id, name, LookOf(id), online, () => pet.SpriteRect)
+            {
+                Activity = () => store.State.Activity,
+                MenuFor = f => FriendMenu(f.Id),
+                Clicked = f => MessageFriend(f.Id),
+            };
+            friendDinos[id] = d;
+            d.Show();
+        }
+    }
+
+    ContextMenuStrip FriendMenu(string id)
+    {
+        var m = new ContextMenuStrip();
+        bool online = lan?.Find(id) != null;
+        m.Items.Add(new ToolStripMenuItem($"{FriendName(id, "친구")}님 디노{(online ? "" : " · 자리 비움")}") { Enabled = false });
+        m.Items.Add(Item(online ? "💬 메시지 보내기…" : "💬 메시지 남기기 (다시 보이면 전해 줘)…", () => MessageFriend(id)));
+        var file = Item(online ? "📎 파일 보내기…" : "📎 파일 보내기 (자리에 있을 때만)", () => { if (LanPeer(id) is { } x) LanFile(x); });
+        file.Enabled = online; m.Items.Add(file);
+        var task = Item(online ? "🙏 작업 부탁하기…" : "🙏 작업 부탁하기 (자리에 있을 때만)", () => { if (LanPeer(id) is { } x) LanTask(x); });
+        task.Enabled = online; m.Items.Add(task);
+        m.Items.Add(Item("🙈 잠깐 숨기기 (내 화면에서만)", () => HideFriend(id)));
+        m.Items.Add(new ToolStripSeparator());
+        m.Items.Add(Item("🔌 연결 끊기…", () => LanUnpair(id)));
+        return m;
+    }
+
+    /// Message to a friend: delivered now when they're here, queued (encrypted, max 50) when they're away.
+    void MessageFriend(string id)
+    {
+        if (lan?.Find(id) is Lan.Peer p) { LanMessage(p); return; }
+        string name = FriendName(id, "친구");
+        string t = Prompt.Ask($"💬 {name}님 디노한테 남길 말", "지금 자리 비움이에요. 다시 보이면 전해 줄게요.", "")?.Trim();
+        if (!string.IsNullOrEmpty(t)) QueueFriendMessage(id, t);
+    }
+
+    void QueueFriendMessage(string id, string t)
+    {
+        string name = FriendName(id, "친구");
+        if (!chat.IsOpen) OpenChat();
+        if (lan != null && lan.Queue(id, t))
+        {
+            chat.Append(ChatForm.Role.System, $"📮 {name}님이 다시 보이면 전해 줄게: {t} (대기 {lan.Outbox(id).Count}개)");
+            if (friendDinos.TryGetValue(id, out var d)) d.Say("Zzz… (깨면 전해 줄게)", 3);
+        }
+        else chat.Append(ChatForm.Role.Error, $"{name}님께 남긴 말이 너무 많아(최대 {Lan.MaxOutbox}개). 다시 보이면 보내 줘!");
+    }
+
+    void HideFriend(string id)
+    {
+        store.Update(s => { s.LanHidden ??= new(); if (!s.LanHidden.Contains(id)) s.LanHidden.Add(id); });
+        SyncFriendDinos();
+        pet.Say($"{FriendName(id, "친구")}님 디노는 잠깐 숨겨 둘게. 근처 친구 메뉴에서 다시 보이게 할 수 있어.", 4, speak: false);
+    }
+
+    void ShowFriend(string id)
+    {
+        store.Update(s => s.LanHidden?.Remove(id));
+        SyncFriendDinos();
+    }
 
     /// Friend requests wait in line so they never cover another card.
     void LanCard(string text, string b0, string b1, string b2, string details, Action<int> handle)
@@ -442,12 +529,13 @@ public sealed class App : ApplicationContext
             case Lan.Paired p:
                 pet.Celebrate();
                 DinoSays($"이제 {p.F.Name}님 디노랑 친구야! 🤝");
+                SyncFriendDinos();
                 break;
             case Lan.Chat c:
             {
                 string name = FriendName(c.F.Id, c.F.Name);
                 using (var icon = LookOf(c.F.Id).Image(1)) chat.AppendFriend(icon, name, c.Text);
-                FriendArrives(c.F.Id, name, c.Text);
+                FriendSays(c.F.Id, name, c.Text);
                 break;
             }
             case Lan.FileOffer f:
@@ -480,19 +568,34 @@ public sealed class App : ApplicationContext
             {
                 string name = FriendName(tr.F.Id, tr.F.Name);
                 using (var icon = LookOf(tr.F.Id).Image(1)) chat.AppendFriend(icon, name, "🙏 부탁한 결과야:\n" + tr.Text);
-                FriendArrives(tr.F.Id, name, "부탁한 거 다 했어!");
+                FriendSays(tr.F.Id, name, "부탁한 거 다 했어!");
                 break;
             }
             case Lan.KeyChanged k:
-                chat.Append(ChatForm.Role.Error, $"{k.Name}님 디노의 열쇠가 바뀌었어. 다른 기기일 수도 있어서 연결하지 않았어. 짝을 해제하고 다시 '친구 하기'를 해 줘.");
+                chat.Append(ChatForm.Role.Error, $"{k.Name}님 디노의 열쇠가 바뀌었어. 다른 기기일 수도 있어서 연결하지 않았어. 연결을 끊고 다시 '친구 하기'를 해 줘.");
+                break;
+            case Lan.LookUpdated:
+                SyncFriendDinos();
+                break;
+            case Lan.Unpaired u:
+            {
+                string name = FriendName(u.F.Id, u.F.Name);
+                if (friendDinos.Remove(u.F.Id, out var d)) d.WalkAway($"{name}님이 연결을 끊었어요", null);
+                if (!chat.IsOpen) OpenChat();
+                chat.Append(ChatForm.Role.System, $"🔌 {name}님이 연결을 끊었어요. 다시 친구가 되려면 '친구 하기'를 다시 해 줘.");
+                SyncFriendDinos();
+                break;
+            }
+            case Lan.Delivered dl:
+                chat.Append(ChatForm.Role.System, $"📮 {FriendName(dl.F.Id, dl.F.Name)}님께 남겨 둔 말 {dl.Count}개를 전했어!");
                 break;
         }
     }
 
-    /// Their dino walks over and says it (or, with visits off, my dino passes it on).
-    void FriendArrives(string id, string name, string text)
+    /// Their dino (on my desktop) says it; if it isn't shown, my dino passes it on.
+    void FriendSays(string id, string name, string text)
     {
-        if (store.State.LanVisits) Visitor.Show(LookOf(id), name, text, pet.SpriteRect);
+        if (friendDinos.TryGetValue(id, out var d)) d.Say(text.Length > 100 ? text[..100] : text);
         else if (!chat.IsOpen) pet.Say($"{name}님 디노: {(text.Length > 100 ? text[..100] : text)}", 6, speak: false);
     }
 
@@ -614,7 +717,10 @@ public sealed class App : ApplicationContext
             lan?.LookChanged();
         }));
         root.DropDownItems.Add(Item("내 외형 공유하기 (친구에게만)", () => { store.Update(x => x.LanShareLook = !x.LanShareLook); if (store.State.LanShareLook) lan?.LookChanged(); }, s.LanShareLook));
-        root.DropDownItems.Add(Item("친구 디노 놀러 오기", () => store.Update(x => x.LanVisits = !x.LanVisits), s.LanVisits));
+        root.DropDownItems.Add(Item("친구 디노 바탕화면에 함께 있기", () => { store.Update(x => x.LanVisits = !x.LanVisits); SyncFriendDinos(); }, s.LanVisits));
+        var maxItem = new ToolStripMenuItem($"화면에 보일 친구 디노: 최대 {s.LanMaxShown}마리");
+        foreach (int n in new[] { 1, 3, 5 }) { int nn = n; maxItem.DropDownItems.Add(Item($"{n}마리", () => { store.Update(x => x.LanMaxShown = nn); SyncFriendDinos(); }, s.LanMaxShown == n)); }
+        root.DropDownItems.Add(maxItem);
         if (s.LanEnabled)
         {
             root.DropDownItems.Add(new ToolStripSeparator());
@@ -630,22 +736,27 @@ public sealed class App : ApplicationContext
                     it.DropDownItems.Add(Item("💬 메시지 보내기…", () => { if (LanPeer(id) is { } x) LanMessage(x); }));
                     it.DropDownItems.Add(Item("📎 파일 보내기…", () => { if (LanPeer(id) is { } x) LanFile(x); }));
                     it.DropDownItems.Add(Item("🙏 작업 부탁하기…", () => { if (LanPeer(id) is { } x) LanTask(x); }));
+                    if (s.LanHidden?.Contains(id) == true) it.DropDownItems.Add(Item("👀 다시 보이기", () => ShowFriend(id)));
                     it.DropDownItems.Add(new ToolStripSeparator());
-                    it.DropDownItems.Add(Item("짝 해제", () => LanUnpair(id)));
+                    it.DropDownItems.Add(Item("🔌 연결 끊기…", () => LanUnpair(id)));
                 }
                 else it.DropDownItems.Add(Item("🤝 친구 하기", () => { if (LanPeer(id) is { } x) LanPair(x); }));
                 root.DropDownItems.Add(it);
             }
-            var away = (s.LanPeers ?? new()).Where(r => visible.All(v => v.Id != r.Id)).ToList();
-            if (away.Count > 0) root.DropDownItems.Add(new ToolStripSeparator());
-            foreach (var r in away)
-            {
-                var it = new ToolStripMenuItem($"{r.Name} (지금 안 보임)") { Image = LookOf(r.Id).Image(1) };
-                string id = r.Id;
-                it.DropDownItems.Add(Item("짝 해제", () => LanUnpair(id)));
-                root.DropDownItems.Add(it);
-            }
             root.DropDownItems.Add(Item("안 보이면?", LanHelp));
+        }
+        // paired friends who are away (also listed when nearby-friends is off: their dinos stay with me)
+        var away = (s.LanPeers ?? new()).Where(r => visible.All(v => v.Id != r.Id)).ToList();
+        if (away.Count > 0) root.DropDownItems.Add(new ToolStripSeparator());
+        foreach (var r in away)
+        {
+            var it = new ToolStripMenuItem($"{r.Name} (자리 비움)") { Image = LookOf(r.Id).Image(1) };
+            string id = r.Id;
+            it.DropDownItems.Add(Item("💬 메시지 남기기…", () => MessageFriend(id)));
+            if (s.LanHidden?.Contains(id) == true) it.DropDownItems.Add(Item("👀 다시 보이기", () => ShowFriend(id)));
+            it.DropDownItems.Add(new ToolStripSeparator());
+            it.DropDownItems.Add(Item("🔌 연결 끊기…", () => LanUnpair(id)));
+            root.DropDownItems.Add(it);
         }
         return root;
     }
@@ -653,8 +764,20 @@ public sealed class App : ApplicationContext
     void LanUnpair(string id)
     {
         string name = FriendName(id, "친구");
+        var r = MessageBox.Show("서로 친구 목록에서 지워져요. 남겨 둔 메시지와 받은 외형도 지워지고, 다시 친구가 되려면 6자리 코드로 다시 짝을 맺어야 해요.",
+            $"{name}님 디노와 연결을 끊을까요?", MessageBoxButtons.OKCancel, MessageBoxIcon.Question);
+        if (r != DialogResult.OK) return;
+        DisconnectFriend(id);
+    }
+
+    void DisconnectFriend(string id)
+    {
+        string name = FriendName(id, "친구");
+        bool here = lan?.Find(id) != null;
         lan?.Unpair(id);
-        pet.Say($"{name}님 디노랑 짝을 풀었어.", 3, speak: false);
+        if (friendDinos.Remove(id, out var d)) d.WalkAway("또 만나! 👋", null);
+        if (!chat.IsOpen) OpenChat();
+        chat.Append(ChatForm.Role.System, $"🔌 {name}님 디노와 연결을 끊었어." + (here ? "" : " 상대가 다시 보이면 알려 줄게."));
     }
 
     /// "김OO 님 디노 찾아 줘", "김OO 디노한테 부탁해 줘" … Returns true when handled here.
@@ -703,6 +826,7 @@ public sealed class App : ApplicationContext
     {
         if (updating) return;
         var (rel, fail, detail) = await Updater.Check();
+        if (fail == Updater.Failure.NoReleases) { if (manual) pet.Say(Updater.Message(fail, detail).Item1, 4, speak: false); return; }
         if (fail != Updater.Failure.None) { if (manual) UpdateAlert(Updater.Message(fail, detail)); return; }
         if (rel == null) { if (manual) pet.Say($"지금이 제일 새 버전이야! (v{Updater.Current}) 🦖", 3, speak: false); return; }
         if (!manual && offeredVersion == rel.Version) return;     // asked already; again tomorrow or from the menu

@@ -30,6 +30,8 @@ public static class LanCrypto
 
     public static string Fingerprint(byte[] pub) => Hex(SHA256.HashData(pub)[..8]);
     public static byte[] SignedPart(byte[] eph) => Encoding.UTF8.GetBytes("dinopet-hs-v1").Concat(eph).ToArray();
+    /// What an "unpair" message signs: both fingerprints, so it can't be replayed to someone else.
+    public static byte[] UnpairPart(string from, string to) => Encoding.UTF8.GetBytes($"dinopet-unpair-v1|{from}|{to}");
 
     /// Uncompressed point 04‖X‖Y (what CryptoKit calls x963Representation).
     public static byte[] X963(ECParameters p) => new byte[] { 4 }.Concat(p.Q.X!).Concat(p.Q.Y!).ToArray();
@@ -116,6 +118,11 @@ public sealed class LanIdentity
         PublicKey = LanCrypto.X963(key.ExportParameters(false));
         Id = LanCrypto.Fingerprint(PublicKey);
     }
+
+    /// Local-only key for the offline message queue (derived from the identity key, never sent anywhere).
+    public byte[] OutboxKey => SHA256.HashData(Encoding.UTF8.GetBytes("dinopet-outbox-v1").Concat(Key.ExportParameters(true).D!).ToArray());
+
+    public byte[] SignUnpair(string to) => Key.SignData(LanCrypto.UnpairPart(Id, to), HashAlgorithmName.SHA256);
 
     /// Kept next to state.json (in the user's own %APPDATA% folder), never inside it.
     public static LanIdentity LoadOrCreate(string dir)
@@ -368,6 +375,10 @@ public sealed class Lan
     public sealed record TaskResult(From F, string Id, string Text) : Incoming;
     public sealed record KeyChanged(string Name) : Incoming;
     public sealed record LookUpdated(From F) : Incoming;
+    public sealed record Unpaired(From F) : Incoming;              // they cut the connection (or we found out they had)
+    public sealed record Delivered(From F, int Count) : Incoming;  // queued messages reached them
+
+    public const int MaxOutbox = 50;
 
     public readonly int Port;
     public readonly LanIdentity Identity;
@@ -504,7 +515,7 @@ public sealed class Lan
                 seen[p.Id] = p;
             }
             if (isNew) Ui(() => OnPeers?.Invoke());
-            Ui(() => PushLookIfNeeded(p));
+            Ui(() => { PushLookIfNeeded(p); SendPendingUnpair(p); FlushOutbox(p); });
         }
     }
 
@@ -559,6 +570,21 @@ public sealed class Lan
         if (!IsTrusted(s.PeerId)) { s.Send(new JsonObject { ["type"] = "answer", ["ok"] = false, ["why"] = "not-paired" }); return; }
         switch (type)
         {
+            case "unpair":
+            {
+                byte[] sig;
+                try { sig = Convert.FromBase64String((string)m["sig"] ?? ""); } catch { sig = Array.Empty<byte>(); }
+                if ((string)m["from"] != s.PeerId || (string)m["to"] != Identity.Id
+                    || !LanCrypto.Verify(s.PeerPub, LanCrypto.UnpairPart(s.PeerId, Identity.Id), sig))
+                {
+                    s.Send(new JsonObject { ["type"] = "answer", ["ok"] = false, ["why"] = "bad-signature" });
+                    return;
+                }
+                UiWait(() => Forget(s.PeerId));
+                s.Send(new JsonObject { ["type"] = "answer", ["ok"] = true });
+                Ui(() => OnIncoming?.Invoke(new Unpaired(from)));
+                break;
+            }
             case "chat":
             {
                 string t = (string)m["text"] ?? "";
@@ -653,12 +679,143 @@ public sealed class Lan
         St.Save();
     });
 
-    public void Unpair(string id)
+    /// Removes everything we keep about a friend: pinned key, look, queued messages, hidden flag. UI thread.
+    public void Forget(string id)
     {
         Trusted.RemoveAll(t => t.Id == id);
-        St.State.LanLooks?.Remove(id);                 // forget their look too
+        St.State.LanLooks?.Remove(id);
+        St.State.LanOutbox?.Remove(id);
+        St.State.LanHidden?.Remove(id);
         sentLook.Remove(id);
         St.Save();
+    }
+
+    /// I cut the connection: forget them now and tell them (now if visible, otherwise the next time their beacon shows up).
+    public void Unpair(string id)
+    {
+        var rec = Trusted.FirstOrDefault(t => t.Id == id);
+        if (rec == null) return;
+        Forget(id);
+        St.State.LanPendingUnpair ??= new();
+        St.State.LanPendingUnpair.RemoveAll(r => r.Id == id);
+        St.State.LanPendingUnpair.Add(rec);
+        St.Save();
+        if (Find(id) is Peer p) SendPendingUnpair(p);
+    }
+
+    readonly HashSet<string> unpairing = new(), flushing = new();
+
+    /// UI thread.
+    public void SendPendingUnpair(Peer p)
+    {
+        var rec = St.State.LanPendingUnpair?.FirstOrDefault(r => r.Id == p.Id);
+        if (!Running || rec == null || !unpairing.Add(p.Id)) return;
+        string sig = Convert.ToBase64String(Identity.SignUnpair(p.Id));
+        Work((ok, _) =>
+        {
+            unpairing.Remove(p.Id);
+            if (ok) { St.State.LanPendingUnpair.RemoveAll(r => r.Id == p.Id); St.Save(); }
+        }, () =>
+        {
+            using var s = Connect(p, rec.Pub);
+            if (s == null) return (false, "");
+            if (!s.Send(new JsonObject { ["type"] = "unpair", ["from"] = Identity.Id, ["to"] = p.Id, ["sig"] = sig }) || s.RecvJson() is not JsonObject a) return (false, "");
+            return ((bool?)a["ok"] == true || (string)a["why"] == "not-paired", "");   // either way they no longer trust us
+        });
+    }
+
+    /// A friend answered "not-paired": they cut us while we were away. Clean up on our side too.
+    (bool, string) Dropped(Peer p)
+    {
+        Ui(() =>
+        {
+            if (!IsTrusted(p.Id)) return;
+            string name = Trusted.FirstOrDefault(t => t.Id == p.Id)?.Name ?? p.Name;
+            Forget(p.Id);
+            OnIncoming?.Invoke(new Unpaired(new From(p.Id, name)));
+        });
+        return (false, $"{p.Name}님과는 연결이 끊겨 있었어. 친구 목록에서 정리했어.");
+    }
+
+    // offline message queue (encrypted at rest, max 50 per friend)
+
+    public static string SealOutbox(List<string> items, byte[] key)
+    {
+        var plain = Encoding.UTF8.GetBytes(new JsonArray(items.Select(x => (JsonNode)x).ToArray()).ToJsonString());
+        var nonce = RandomNumberGenerator.GetBytes(12);
+        var c = new byte[plain.Length]; var tag = new byte[16];
+        using var g = new AesGcm(key, 16);
+        g.Encrypt(nonce, plain, c, tag);
+        return Convert.ToBase64String(nonce.Concat(c).Concat(tag).ToArray());
+    }
+
+    public static List<string> OpenOutbox(string s, byte[] key)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(s)) return new();
+            var d = Convert.FromBase64String(s);
+            if (d.Length < 28) return new();
+            var p = new byte[d.Length - 28];
+            using var g = new AesGcm(key, 16);
+            g.Decrypt(d[..12], d[12..^16], d[^16..], p);
+            return (JsonNode.Parse(p) as JsonArray)?.Select(x => (string)x).Where(x => x != null).ToList() ?? new();
+        }
+        catch { return new(); }
+    }
+
+    public List<string> Outbox(string id) =>
+        OpenOutbox(St.State.LanOutbox != null && St.State.LanOutbox.TryGetValue(id, out var s) ? s : null, Identity.OutboxKey);
+
+    /// Queues a message for an away friend. False when the queue is full.
+    public bool Queue(string id, string text)
+    {
+        var items = Outbox(id);
+        if (items.Count >= MaxOutbox) return false;
+        items.Add(text.Length > 2000 ? text[..2000] : text);
+        St.State.LanOutbox ??= new();
+        St.State.LanOutbox[id] = SealOutbox(items, Identity.OutboxKey);
+        St.Save();
+        return true;
+    }
+
+    /// Sends queued items in order until one fails; returns the ones still waiting.
+    public static List<string> Drain(List<string> items, Func<string, bool> send)
+    {
+        var rest = new List<string>(items);
+        while (rest.Count > 0 && send(rest[0])) rest.RemoveAt(0);
+        return rest;
+    }
+
+    /// UI thread: the friend is back — deliver what we queued.
+    public void FlushOutbox(Peer p)
+    {
+        if (!Running || !IsTrusted(p.Id) || flushing.Contains(p.Id)) return;
+        var items = Outbox(p.Id);
+        if (items.Count == 0) return;
+        flushing.Add(p.Id);
+        var rest = items;
+        Work((_, _) =>
+        {
+            flushing.Remove(p.Id);
+            if (!IsTrusted(p.Id)) return;
+            var left = rest.Concat(Outbox(p.Id).Skip(items.Count)).ToList();      // keep anything queued meanwhile
+            if (left.Count == 0) St.State.LanOutbox.Remove(p.Id); else St.State.LanOutbox[p.Id] = SealOutbox(left, Identity.OutboxKey);
+            St.Save();
+            int sent = items.Count - rest.Count;
+            if (sent > 0) OnIncoming?.Invoke(new Delivered(new From(p.Id, p.Name), sent));
+        }, () =>
+        {
+            rest = Drain(items, text =>
+            {
+                using var s = Connect(p, false);
+                if (s == null) return false;
+                var a = s.Send(new JsonObject { ["type"] = "chat", ["text"] = text }) ? s.RecvJson() : null;
+                if ((string)a?["why"] == "not-paired") { Dropped(p); return false; }
+                return (bool?)a?["ok"] == true;
+            });
+            return (true, "");
+        });
     }
 
     /// UI thread. Sends our look to a paired friend when it changed since the last delivery.
@@ -673,7 +830,9 @@ public sealed class Lan
         {
             using var s = Connect(p, false);
             if (s == null) return (false, "");
-            return (s.Send(new JsonObject { ["type"] = "look", ["look"] = payload }) && (bool?)s.RecvJson()?["ok"] == true, "");
+            var a = s.Send(new JsonObject { ["type"] = "look", ["look"] = payload }) ? s.RecvJson() : null;
+            if ((string)a?["why"] == "not-paired") return Dropped(p);
+            return ((bool?)a?["ok"] == true, "");
         });
     }
 
@@ -683,6 +842,14 @@ public sealed class Lan
     // MARK: outgoing (done on the UI thread: ok, friendly reason)
 
     LanSession Connect(Peer p, bool pairing)
+    {
+        if (pairing) return Connect(p, (string)null);
+        var known = Trusted.FirstOrDefault(t => t.Id == p.Id);
+        return known == null ? null : Connect(p, known.Pub);
+    }
+
+    /// `pin` = the public key we expect (null only while pairing).
+    LanSession Connect(Peer p, string pin)
     {
         if (!LanNet.Allowed(p.Ip)) return null;
         var c = new TcpClient();
@@ -694,11 +861,7 @@ public sealed class Lan
         var s = new LanSession(c.GetStream(), true) { Client = c };
         s.SetTimeout(20_000);
         if (!s.Handshake(Identity, DisplayName(), DinoName()) || s.PeerId != p.Id) { s.Dispose(); return null; }
-        if (!pairing)
-        {
-            var known = Trusted.FirstOrDefault(t => t.Id == p.Id);
-            if (known == null || known.Pub != Convert.ToBase64String(s.PeerPub)) { s.Dispose(); return null; }
-        }
+        if (pin != null && pin != Convert.ToBase64String(s.PeerPub)) { s.Dispose(); return null; }
         return s;
     }
 
@@ -730,8 +893,9 @@ public sealed class Lan
     {
         using var s = Connect(p, false);
         if (s == null) return (false, Unreachable);
-        bool ok = s.Send(new JsonObject { ["type"] = "chat", ["text"] = text.Length > 2000 ? text[..2000] : text }) && (bool?)s.RecvJson()?["ok"] == true;
-        return ok ? (true, "") : (false, "전하지 못했어.");
+        var a = s.Send(new JsonObject { ["type"] = "chat", ["text"] = text.Length > 2000 ? text[..2000] : text }) ? s.RecvJson() : null;
+        if ((string)a?["why"] == "not-paired") return Dropped(p);
+        return (bool?)a?["ok"] == true ? (true, "") : (false, "전하지 못했어.");
     });
 
     public void SendFile(Peer p, string path, Action<bool, string> done) => Work(done, () =>
@@ -744,6 +908,7 @@ public sealed class Lan
         s.SetTimeout(130_000);
         if (!s.Send(new JsonObject { ["type"] = "file-offer", ["name"] = Path.GetFileName(path), ["size"] = data.Length }) || s.RecvJson() is not JsonObject a)
             return (false, "대답이 없었어.");
+        if ((string)a["why"] == "not-paired") return Dropped(p);
         if ((bool?)a["ok"] != true) return (false, (string)a["why"] == "too-big" ? "파일이 너무 커." : $"{p.Name} 님이 이번엔 안 받았어.");
         s.SetTimeout(30_000);
         for (int off = 0; off < data.Length; off += 64 * 1024)
@@ -759,6 +924,7 @@ public sealed class Lan
         s.SetTimeout(130_000);
         if (!s.Send(new JsonObject { ["type"] = "task", ["id"] = id, ["text"] = text.Length > MaxText ? text[..MaxText] : text }) || s.RecvJson() is not JsonObject a)
             return (false, "대답이 없었어.");
+        if ((string)a["why"] == "not-paired") return Dropped(p);
         return (bool?)a["ok"] == true ? (true, "") : (false, $"{p.Name} 님이 이번엔 어렵대.");
     });
 

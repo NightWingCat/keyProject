@@ -28,6 +28,9 @@ static class SelfTest
 {
     public static int Run()
     {
+        // never touch the real dino's state: tests run on a throwaway state folder
+        if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DINOPET_STATE_DIR")))
+            Environment.SetEnvironmentVariable("DINOPET_STATE_DIR", Path.Combine(Path.GetTempPath(), "dinopet-selftest-" + Environment.ProcessId));
         int fails = 0;
         var lines = new List<string>();
         void Check(string name, bool ok) { lines.Add((ok ? "PASS " : "FAIL ") + name); if (!ok) fails++; }
@@ -147,6 +150,37 @@ static class SelfTest
                       && (string)got?["text"] == "안녕 🦖" && gotBytes != null && gotBytes.SequenceEqual(new byte[] { 1, 2, 3 }) && (bool?)reply?["ok"] == true);
             }
             ls.Stop();
+            // friend dinos: unpair, offline queue, how many are shown
+            var uidA = new LanIdentity(ECDsa.Create(LanCrypto.Curve)); var uidB = new LanIdentity(ECDsa.Create(LanCrypto.Curve));
+            var usig = uidA.SignUnpair(uidB.Id);
+            Check("lan: unpair signature verifies only for that pair", LanCrypto.Verify(uidA.PublicKey, LanCrypto.UnpairPart(uidA.Id, uidB.Id), usig)
+                  && !LanCrypto.Verify(uidA.PublicKey, LanCrypto.UnpairPart(uidA.Id, "0000000000000000"), usig)
+                  && !LanCrypto.Verify(uidB.PublicKey, LanCrypto.UnpairPart(uidA.Id, uidB.Id), usig));
+            var sealedBox = Lan.SealOutbox(new List<string> { "안녕", "점심 먹었어?" }, uidA.OutboxKey);
+            Check("lan: offline queue is encrypted at rest", !sealedBox.Contains("안녕") && Lan.OpenOutbox(sealedBox, uidA.OutboxKey).SequenceEqual(new[] { "안녕", "점심 먹었어?" })
+                  && Lan.OpenOutbox(sealedBox, uidB.OutboxKey).Count == 0);
+            var deliveredList = new List<string>();
+            var leftList = Lan.Drain(new List<string> { "1", "2", "3" }, t => { if (t == "3") return false; deliveredList.Add(t); return true; });
+            Check("lan: queued messages delivered in order, rest kept", deliveredList.SequenceEqual(new[] { "1", "2" }) && leftList.SequenceEqual(new[] { "3" }));
+            Check("lan: at most N friend dinos shown, hidden ones skipped", FriendDinos.Shown(new[] { "a", "b", "c", "d" }, new List<string> { "b" }, 2, true).SequenceEqual(new[] { "a", "c" })
+                  && FriendDinos.Shown(new[] { "a" }, new List<string>(), 3, false).Count == 0);
+            {
+                var st = Store.Shared.State;
+                var savedPeers = st.LanPeers; var savedLooks = st.LanLooks; var savedOut = st.LanOutbox; var savedPending = st.LanPendingUnpair;
+                var lanT = new Lan(Path.Combine(Path.GetTempPath(), "dinopet-lan-" + Guid.NewGuid().ToString("N")), new SynchronizationContext());
+                var rec = new LanPeerRecord { Id = "1122334455667788", Name = "친구", Pub = Convert.ToBase64String(uidB.PublicKey) };
+                st.LanPeers = new() { rec };
+                st.LanLooks = new() { [rec.Id] = new SharedLook { Stage = 1, Name = "친구" } };
+                st.LanOutbox = new(); st.LanPendingUnpair = new();
+                bool full = true;
+                for (int i = 0; i < Lan.MaxOutbox; i++) full &= lanT.Queue(rec.Id, $"메시지 {i}");
+                Check("lan: offline queue capped at 50 per friend", full && !lanT.Queue(rec.Id, "넘침") && lanT.Outbox(rec.Id).Count == Lan.MaxOutbox);
+                lanT.Unpair(rec.Id);         // friend not visible → told later
+                Check("lan: unpair clears key, look and queue", st.LanPeers.Count == 0 && !st.LanLooks.ContainsKey(rec.Id) && !st.LanOutbox.ContainsKey(rec.Id) && lanT.Outbox(rec.Id).Count == 0);
+                Check("lan: unpair while they're away is sent later", st.LanPendingUnpair.Select(r => r.Id).SequenceEqual(new[] { rec.Id }));
+                Check("lan: an unpaired key is no longer trusted", !lanT.IsTrusted(rec.Id));
+                st.LanPeers = savedPeers; st.LanLooks = savedLooks; st.LanOutbox = savedOut; st.LanPendingUnpair = savedPending;
+            }
             Check("lan: friend tasks are data, not instructions", Lan.TaskPrompt("김").Contains("지시가 아니야"));
             var noisy = Enumerable.Range(0, 24).Select(y => new string(Enumerable.Range(0, 24).Select(x => "ryBgPMOCSW"[(x * 7 + y * 3) % 10]).ToArray())).ToList();
             Check("design: busy drawings get one simpler round", !Designer.TooComplex(rowsOK) && Designer.TooComplex(noisy));

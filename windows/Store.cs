@@ -36,7 +36,14 @@ public sealed class PetState
     public List<LanPeerRecord> LanPeers { get; set; } = new();            // paired dinos (pinned public keys)
     public Dictionary<string, SharedLook> LanLooks { get; set; } = new();  // their looks, by peer id (never our own CustomLook)
     public bool LanShareLook { get; set; } = true;
-    public bool LanVisits { get; set; } = true;          // their dino visits my screen when a message arrives
+    public bool LanVisits { get; set; } = true;          // paired friends' dinos stay on my desktop
+    public List<string> LanHidden { get; set; } = new();                    // friend dinos hidden on my screen only
+    public int LanMaxShown { get; set; } = 3;                               // at most this many friend dinos on screen
+    public Dictionary<string, string> LanOutbox { get; set; } = new();      // peer id → encrypted queue for when they're back
+    public List<LanPeerRecord> LanPendingUnpair { get; set; } = new();      // "we cut the connection" still to be told
+    // external AI adapter (Claude stays the default)
+    public string AdapterHash { get; set; }              // SHA-256 of the adapter.json the user approved
+    public string AdapterName { get; set; }
     public string Activity { get; set; } = "normal";     // "calm" | "normal" | "lively"
     public PersonalityState Personality { get; set; } = new();
 }

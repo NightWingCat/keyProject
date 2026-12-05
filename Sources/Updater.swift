@@ -8,7 +8,7 @@ enum Updater {
     static let macAsset = "DinoPet-mac.zip"
 
     struct Release: Equatable { let version: String; let notes: String; let assets: [String: URL] }
-    enum Failure: Error { case network(String), notFound, noAsset, badChecksum, badBundle, swap(String) }
+    enum Failure: Error { case network(String), notFound, noReleases, noAsset, badChecksum, badBundle, swap(String) }
 
     static var current: String { Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0" }
 
@@ -77,7 +77,13 @@ enum Updater {
     /// Latest release, or nil when none is newer. Errors only for real failures.
     static func check(_ done: @escaping (Result<Release?, Failure>) -> Void) {
         get(URL(string: "https://api.github.com/repos/\(repo)/releases/latest")!) { data, code, err in
-            if code == 404 { done(.failure(.notFound)); return }
+            if code == 404 {
+                // no published release yet (the repo itself answers) vs. a wrong/missing repo
+                get(URL(string: "https://api.github.com/repos/\(repo)")!) { _, rc, rerr in
+                    done(.failure(rc == 200 ? .noReleases : rc == 404 ? .notFound : .network(rerr ?? "HTTP \(rc)")))
+                }
+                return
+            }
             guard code == 200, let data, let rel = parseRelease(data) else { done(.failure(.network(err ?? "HTTP \(code)"))); return }
             done(.success(compare(rel.version, current) > 0 ? rel : nil))
         }
@@ -147,7 +153,8 @@ enum Updater {
 
     static func message(_ f: Failure) -> (String, String) {
         switch f {
-        case .notFound: return ("아직 올라온 업데이트가 없어요.", "GitHub 저장소 \(repo)의 Release를 찾지 못했어요 (404).")
+        case .noReleases: return ("아직 공개된 업데이트가 없어요. 지금 버전이 최신이에요 🦖", "GitHub 저장소 \(repo)에 공개된 Release가 아직 없어요.")
+        case .notFound: return ("업데이트 저장소를 찾지 못했어요.", "GitHub 저장소 \(repo)를 찾지 못했어요 (404).")
         case .network(let e): return ("인터넷 연결을 확인해 줘. 나중에 다시 해 볼게!", e)
         case .noAsset: return ("이번 버전에는 맥용 파일이 없어요.", "Release에 \(macAsset)와 SHA256SUMS가 있어야 해요.")
         case .badChecksum: return ("받은 파일이 이상해서 설치하지 않았어. 안전이 먼저야!", "SHA256이 SHA256SUMS와 달라요.")

@@ -30,6 +30,7 @@ final class Brain {
     // MARK: Public
 
     func send(_ text: String) {
+        if let ad = Adapter.active { sendViaAdapter(ad, text); return }
         if proc?.isRunning != true {
             do { try start() } catch {
                 onEvent?(.failed(error.localizedDescription)); return
@@ -49,6 +50,7 @@ final class Brain {
     }
 
     func interrupt() {
+        if busy, let ap = adapterProc { ap.terminate(); return }
         guard busy, proc?.isRunning == true else { return }
         write(["type": "control_request", "request_id": UUID().uuidString, "request": ["subtype": "interrupt"]])
         interruptTimer?.invalidate()
@@ -62,6 +64,8 @@ final class Brain {
     func reset() {
         proc?.terminate()
         proc = nil
+        adapterProc?.terminate()
+        adapterHistory.removeAll()
         busy = false
         sessionAllowed.removeAll()
         Store.shared.state.sessionId = nil
@@ -77,6 +81,35 @@ final class Brain {
         proc = nil
     }
     var needsRefresh = false
+
+    // MARK: External AI adapter (conversation only, no tools)
+
+    private var adapterProc: Process?
+    private var adapterHistory: [[String: String]] = []
+
+    private func sendViaAdapter(_ ad: AdapterConfig, _ text: String) {
+        busy = true
+        adapterHistory.append(["role": "user", "content": "[지금 시각: \(Companion.timeNote())]\n\(text)"])
+        if adapterHistory.count > 30 { adapterHistory.removeFirst(adapterHistory.count - 30) }
+        let system = systemPrompt() + "\n\n[연결 방식] 지금은 \(ad.name)로 대화 중이라 도구를 쓸 수 없어. 명령 실행·앱 조작·파일 작업은 할 수 없다고 솔직히 말하고, 말로만 도와줘."
+        let req = Adapter.request(system: system, messages: adapterHistory, wantJson: false)
+        Adapter.run(ad, request: req, started: { [weak self] p in DispatchQueue.main.async { self?.adapterProc = p } }) { [weak self] reply, error, _ in
+            guard let self else { return }
+            self.adapterProc = nil
+            self.busy = false
+            if let reply {
+                self.adapterHistory.append(["role": "assistant", "content": reply])
+                self.onEvent?(.text(reply))
+                self.onEvent?(.done(isError: false, message: nil))
+            } else if error == "멈췄어요." {
+                self.adapterHistory.removeLast()
+                self.onEvent?(.done(isError: false, message: nil))
+            } else {
+                self.adapterHistory.removeLast()
+                self.onEvent?(.failed("\(ad.name) 연결에 문제가 생겼어요: \(error ?? "")"))
+            }
+        }
+    }
 
     // MARK: Process
 
