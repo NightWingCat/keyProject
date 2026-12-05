@@ -28,6 +28,62 @@ static class Native
         watch.Start();
     }
 
+    [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr hWnd);
+
+    /// An invisible always-on-top window to own dialogs, so a dialog opened from the pet (which never takes
+    /// focus) or from a menu comes up in front of everything, including the always-on-top chat window.
+    public static System.Windows.Forms.Form TopOwner()
+    {
+        var o = new System.Windows.Forms.Form
+        {
+            ShowInTaskbar = false, FormBorderStyle = System.Windows.Forms.FormBorderStyle.None, TopMost = true,
+            StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new Point(-32000, -32000),
+            Size = new Size(1, 1), Opacity = 0,
+        };
+        o.Show();
+        o.Activate();
+        SetForegroundWindow(o.Handle);
+        return o;
+    }
+
+    /// Make a dialog come to the very front when it opens (and keep it there for a moment while menus close).
+    public static void Front(System.Windows.Forms.Form f)
+    {
+        f.TopMost = true;
+        f.Shown += (_, _) =>
+        {
+            void Up() { if (f.IsDisposed || !f.Visible) return; f.TopMost = true; f.BringToFront(); BringWindowToTop(f.Handle); f.Activate(); SetForegroundWindow(f.Handle); }
+            Up();
+            int n = 0;
+            var t = new System.Windows.Forms.Timer { Interval = 150 };
+            t.Tick += (_, _) => { Up(); if (++n >= 6) { t.Stop(); t.Dispose(); } };
+            t.Start();
+        };
+    }
+
+    /// MessageBox in front of everything (see TopOwner).
+    public static System.Windows.Forms.DialogResult Box(string text, string title,
+        System.Windows.Forms.MessageBoxButtons buttons = System.Windows.Forms.MessageBoxButtons.OK,
+        System.Windows.Forms.MessageBoxIcon icon = System.Windows.Forms.MessageBoxIcon.None)
+    {
+        using var o = TopOwner();
+        return System.Windows.Forms.MessageBox.Show(o, text, title, buttons, icon);
+    }
+
+    /// ShowDialog in front of everything (see TopOwner and Front).
+    public static System.Windows.Forms.DialogResult Modal(System.Windows.Forms.Form f)
+    {
+        using var o = TopOwner();
+        Front(f);
+        return f.ShowDialog(o);
+    }
+
+    public static System.Windows.Forms.DialogResult Modal(System.Windows.Forms.CommonDialog d)
+    {
+        using var o = TopOwner();
+        return d.ShowDialog(o);
+    }
+
     /// The menu or one of its open submenus is under the point.
     public static bool OverMenu(System.Windows.Forms.ToolStripDropDown d, Point p)
     {

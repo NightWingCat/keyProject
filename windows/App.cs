@@ -666,7 +666,7 @@ public sealed class App : ApplicationContext
     void LanFile(Lan.Peer p)
     {
         using var dlg = new OpenFileDialog { Title = $"{p.Name}님 디노한테 보낼 파일 (50MB까지, 상대가 받기를 눌러야 가요)" };
-        if (dlg.ShowDialog() != DialogResult.OK) return;
+        if (Native.Modal(dlg) != DialogResult.OK) return;
         string path = dlg.FileName, file = Path.GetFileName(path);
         if (!chat.IsOpen) OpenChat();
         chat.Append(ChatForm.Role.System, $"📎 '{file}'를 {p.Name}님께 보내는 중… (상대가 받기를 눌러야 해)");
@@ -694,7 +694,7 @@ public sealed class App : ApplicationContext
         if (store.State.KidMode && !ParentGate("근처 친구 디노를 켜면 같은 네트워크의 다른 DinoPet과 메시지·파일을 주고받을 수 있어요.")) return;
         if (!store.State.LanNoticeShown)
         {
-            var r = MessageBox.Show(
+            var r = Native.Box(
                 "같은 와이파이(같은 네트워크)에 있는 동료의 DinoPet과 메시지·파일·작업 부탁을 주고받아요. 인터넷이나 다른 서버는 쓰지 않아요.\n" +
                 "처음엔 서로 '친구 하기'를 하고 두 화면의 확인 코드가 같은지 봐야 해요. 이후 대화는 암호화돼요.\n" +
                 "받은 요청은 항상 내가 [수락]해야 실행되고, 내 컴퓨터를 원격으로 조작하는 기능은 없어요.\n\n" +
@@ -714,7 +714,7 @@ public sealed class App : ApplicationContext
         pet.Say("근처 친구 디노를 찾는 중… 👀", 3, speak: false);
     }
 
-    static void LanHelp() => MessageBox.Show(
+    static void LanHelp() => Native.Box(
         "• 두 컴퓨터가 같은 와이파이(같은 네트워크)에 있는지 확인해 줘. 다른 층·게스트 와이파이면 안 보일 수 있어.\n" +
         "• 회사 와이파이가 기기끼리 연결을 막아 둘 수도 있어(클라이언트 격리). 그럴 땐 IT 담당자에게 물어봐 줘.\n" +
         "• 상대도 '근처 친구 디노'를 켜 둬야 해.\n" +
@@ -783,7 +783,7 @@ public sealed class App : ApplicationContext
     void LanUnpair(string id)
     {
         string name = FriendName(id, "친구");
-        var r = MessageBox.Show("서로 친구 목록에서 지워져요. 남겨 둔 메시지와 받은 외형도 지워지고, 다시 친구가 되려면 6자리 코드로 다시 짝을 맺어야 해요.",
+        var r = Native.Box("서로 친구 목록에서 지워져요. 남겨 둔 메시지와 받은 외형도 지워지고, 다시 친구가 되려면 6자리 코드로 다시 짝을 맺어야 해요.",
             $"{name}님 디노와 연결을 끊을까요?", MessageBoxButtons.OKCancel, MessageBoxIcon.Question);
         if (r != DialogResult.OK) return;
         DisconnectFriend(id);
@@ -861,8 +861,8 @@ public sealed class App : ApplicationContext
             + (git ? "이 앱은 git으로 받은 폴더에서 실행 중이에요. Fork에서 pull 받으면 새 버전이 돼요."
                    : "업데이트하면 앱이 잠깐 꺼졌다가 다시 켜져요. 디노와 나눈 이야기와 설정은 그대로예요.\n\n지금 업데이트할까요?");
         string title = $"🦖 새 버전 {rel.Version}이 나왔어요!";
-        if (git) { MessageBox.Show(text, title, MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
-        if (MessageBox.Show(text, title, MessageBoxButtons.YesNo, MessageBoxIcon.Information) != DialogResult.Yes) return;
+        if (git) { Native.Box(text, title, MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
+        if (Native.Box(text, title, MessageBoxButtons.YesNo, MessageBoxIcon.Information) != DialogResult.Yes) return;
         if (store.State.KidMode && !ParentGate("앱을 업데이트하려면 보호자 확인이 필요해요.")) return;
         updating = true;
         pet.Say("새 옷 갈아입는 중… 금방 돌아올게! 🦖", 6, speak: false);
@@ -876,7 +876,7 @@ public sealed class App : ApplicationContext
     }
 
     static void UpdateAlert((string msg, string why) m) =>
-        MessageBox.Show(m.msg + "\n\n자세히: " + m.why, "DinoPet 업데이트", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        Native.Box(m.msg + "\n\n자세히: " + m.why, "DinoPet 업데이트", MessageBoxButtons.OK, MessageBoxIcon.Information);
 
     void AskPersona(string name)
     {
@@ -1395,7 +1395,7 @@ public sealed class App : ApplicationContext
         var cancel = new Button { Text = "취소", Left = 342, Top = 140, Width = 64, DialogResult = DialogResult.Cancel };
         f.Controls.AddRange(new Control[] { label, box, make, file, clip, cancel });
         f.AcceptButton = make; f.CancelButton = cancel;
-        var r = f.ShowDialog();
+        var r = Native.Modal(f);
         string text = box.Text.Trim();
         switch (r)
         {
@@ -1404,7 +1404,7 @@ public sealed class App : ApplicationContext
                 break;
             case DialogResult.Yes:
                 using (var open = new OpenFileDialog { Filter = "그림|*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.webp" })
-                    if (open.ShowDialog() == DialogResult.OK && Designer.PngDataFromFile(open.FileName) is byte[] png)
+                    if (Native.Modal(open) == DialogResult.OK && Designer.PngDataFromFile(open.FileName) is byte[] png)
                         StartDesign(text.Length > 0 ? text : null, png);
                 break;
             case DialogResult.Retry:
@@ -1580,7 +1580,7 @@ public sealed class App : ApplicationContext
 
     void ForgetChat()
     {
-        if (MessageBox.Show("디노가 지금까지 나눈 대화를 잊어요. 이름·우정·성격은 그대로예요.", "대화 기억을 지울까요?",
+        if (Native.Box("디노가 지금까지 나눈 대화를 잊어요. 이름·우정·성격은 그대로예요.", "대화 기억을 지울까요?",
                 MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
         ChatLog.Clear();
         brain.Reset();
@@ -1590,7 +1590,7 @@ public sealed class App : ApplicationContext
 
     void ResetEgg()
     {
-        var r = MessageBox.Show("공룡이 다시 알로 돌아가고 친구 이름, 우정, 대화 기록이 초기화돼요.", "알부터 다시 시작할까요?",
+        var r = Native.Box("공룡이 다시 알로 돌아가고 친구 이름, 우정, 대화 기록이 초기화돼요.", "알부터 다시 시작할까요?",
             MessageBoxButtons.OKCancel, MessageBoxIcon.Question);
         if (r != DialogResult.OK) return;
         ChatLog.Clear();
@@ -1622,7 +1622,7 @@ static class Prompt
         f.Controls.AddRange(new Control[] { label, box, ok, cancel });
         f.AcceptButton = ok; f.CancelButton = cancel;
         f.Shown += (_, _) => box.Focus();
-        return f.ShowDialog() == DialogResult.OK ? box.Text : null;
+        return Native.Modal(f) == DialogResult.OK ? box.Text : null;
     }
 
     public static string AskLong(string title, string message, string value)
@@ -1640,6 +1640,6 @@ static class Prompt
         f.Controls.AddRange(new Control[] { label, box, ok, cancel });
         f.CancelButton = cancel;
         f.Shown += (_, _) => box.Focus();
-        return f.ShowDialog() == DialogResult.OK ? box.Text : null;
+        return Native.Modal(f) == DialogResult.OK ? box.Text : null;
     }
 }
