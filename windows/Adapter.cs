@@ -288,6 +288,28 @@ public static class Adapter
     /// `--check-adapter`: spec check + ping, printed (and saved to adapter\check.txt) so the user's AI can fix things itself.
     public static int CheckMain()
     {
+        try { return CheckCore(); }
+        catch (Exception ex)
+        {
+            // e.g. DINOPET_STATE_DIR points somewhere that can't be created or read
+            string dir = Environment.GetEnvironmentVariable("DINOPET_STATE_DIR");
+            Print(new List<string> { "오류: DinoPet 상태 폴더를 열 수 없어요" + (string.IsNullOrEmpty(dir) ? "." : $" (DINOPET_STATE_DIR={dir}).") + " 경로를 확인해 주세요.", "자세히: " + ex.Message });
+            return 1;
+        }
+    }
+
+    static void Print(List<string> lines)
+    {
+        try
+        {
+            using var w = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true };
+            foreach (var l in lines) w.WriteLine(l);
+        }
+        catch { }
+    }
+
+    static int CheckCore()
+    {
         var lines = new List<string> { "어댑터 파일: " + FilePath };
         int code = 1;
         var cur = Current();
@@ -310,12 +332,7 @@ public static class Adapter
                 if (!string.IsNullOrEmpty(r.Stderr)) lines.Add("stderr:\n" + r.Stderr);
             }
         }
-        try
-        {
-            using var w = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true };
-            foreach (var l in lines) w.WriteLine(l);
-        }
-        catch { }
+        Print(lines);
         try { Directory.CreateDirectory(Dir); File.WriteAllLines(Path.Combine(Dir, "check.txt"), lines); } catch { }
         return code;
     }
