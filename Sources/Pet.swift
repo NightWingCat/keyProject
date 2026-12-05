@@ -6,7 +6,7 @@ let canvasH = 30
 let spriteX = 4.0
 let spriteY = 6.0
 
-enum Mode { case egg, hatching, idle, walk, sleep, drag, air, eat, climb }
+enum Mode { case egg, hatching, idle, walk, sleep, drag, air, eat, climb, spin, look }
 enum Emote { case none, think, bang, heart, sleep }
 
 // MARK: - Windows
@@ -150,7 +150,9 @@ final class PetController: NSObject {
     private(set) var mode: Mode = .idle
     var emote: Emote = .none
     var talkingUntil: Date = .distantPast
-    var stayStill = false          // e.g. while the chat panel is open
+    var stayStill = false          // (unused now: the pet keeps playing while the chat is open)
+    /// While the chat is open the pet plays within ~300 pt of this point (window origin).
+    var leash: NSPoint?
 
     private var pos = NSPoint.zero  // window origin
     private var vx: CGFloat = 0, vy: CGFloat = 0
@@ -163,6 +165,10 @@ final class PetController: NSObject {
     private var lastScan: TimeInterval = -1
     private var climbAfterWalk = false
     private var walkTargetY: CGFloat = 0
+    private var speedMul: CGFloat = 1      // 1 = walk, ~2.6 = run
+    private var hopsLeft = 0               // bouncy hop series
+    private var chasing = false
+    private var chaseUntil: TimeInterval = 0
     private var restY: CGFloat?            // desktop rule: the height the dino stands at
     private var climbRight = true
     private var climbTop: CGFloat = 0
@@ -298,11 +304,10 @@ final class PetController: NSObject {
     func celebrate() { celebrateUntil = clock + 1.6; Sound.play("Glass") }
 
     func petted() {
-        guard mode == .idle || mode == .walk || mode == .sleep, clock - lastPet > 3 else { return }
+        guard [.idle, .walk, .sleep, .look, .spin].contains(mode), clock - lastPet > 3 else { return }
         lastPet = clock
         lastInteraction = Date()
-        if mode == .sleep { setMode(.idle) }
-        if mode == .walk { setMode(.idle) }
+        if mode != .idle { chasing = false; speedMul = 1; setMode(.idle) }
         emote = .heart
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
             if self?.emote == .heart { self?.emote = .none }
@@ -366,13 +371,15 @@ final class PetController: NSObject {
 
     func jump(_ v: CGFloat) {
         if mode != .air { restY = pos.y }    // desktop rule: land back where it jumped from
+        hopsLeft = 0
         vy = v * CGFloat(scale) / 4; vx = 0; standing = nil; setMode(.air)
     }
 
     func wake() { if mode == .sleep { setMode(.idle) }; lastInteraction = Date() }
 
     func forceSleep() {
-        guard mode == .idle || mode == .walk else { return }
+        guard [.idle, .walk, .look, .spin].contains(mode) else { return }
+        chasing = false; speedMul = 1
         setMode(.sleep)
     }
 
@@ -402,7 +409,13 @@ final class PetController: NSObject {
     private func setMode(_ m: Mode) {
         mode = m
         modeTime = 0
-        if m == .idle { idleFor = Double.random(in: 2...6) }
+        if m == .idle {
+            switch PetController.activity {
+            case 0: idleFor = Double.random(in: 3...7)
+            case 2: idleFor = Double.random(in: 0.4...1.4)
+            default: idleFor = Double.random(in: 1...3)
+            }
+        }
     }
 
     // MARK: Simulation
@@ -435,46 +448,40 @@ final class PetController: NSObject {
                 onAte?()
             }
         case .idle:
-            if stayStill { modeTime = 0; break }
-            if Date().timeIntervalSince(lastInteraction) > 120 && emote == .none { setMode(.sleep); break }
-            if modeTime > idleFor {
-                let r = Double.random(in: 0...1)
-                if r < 0.3, !desktop, Store.shared.state.roam, Date() > talkingUntil, let p = hopCandidate() {
-                    hop(to: p)
-                } else if r < 0.75 {
-                    let plat = standing ?? floorPlatform()
-                    let half = CGFloat(spriteX + 12) * s
-                    let minX = max(vf.minX - CGFloat(spriteX) * s, plat.minX + 8 * s - half)
-                    let maxX = min(vf.maxX - window.frame.width + CGFloat(spriteX) * s, plat.maxX - 8 * s - half)
-                    walkTarget = CGFloat.random(in: min(minX, maxX)...max(minX, maxX))
-                    walkTargetY = pos.y
-                    if desktop {
-                        let all = standRange(), reach = vf.height * 0.4
-                        let lo = max(all.lowerBound, pos.y - reach), hi = min(all.upperBound, pos.y + reach)
-                        walkTargetY = CGFloat.random(in: lo...max(lo, hi))
-                        walkTarget = CGFloat.random(in: (vf.minX - CGFloat(spriteX) * s)...(vf.maxX - window.frame.width + CGFloat(spriteX) * s))
-                    }
-                    facingRight = walkTarget > pos.x
-                    setMode(.walk)
-                } else {
-                    if Double.random(in: 0...1) < 0.3 { facingRight.toggle() }
-                    setMode(.idle)
-                }
-            }
+            if Date() < talkingUntil { modeTime = 0; break }          // pause only while talking
+            if Date().timeIntervalSince(lastInteraction) > 600 && emote == .none { setMode(.sleep); break }
+            if modeTime > idleFor { chooseActivity(vf: vf, s: s) }
         case .walk:
-            if stayStill { setMode(.idle); break }
-            let step = 9 * s * CGFloat(dt)
+            if Date() < talkingUntil { chasing = false; setMode(.idle); break }
+            if chasing {
+                let c = NSEvent.mouseLocation
+                walkTarget = max(vf.minX - CGFloat(spriteX) * s, min(c.x - CGFloat(spriteX + 12) * s, vf.maxX - window.frame.width + CGFloat(spriteX) * s))
+                if desktop { let r = standRange(); walkTargetY = min(max(c.y - 4 * s, r.lowerBound), r.upperBound) }
+            }
+            let step = 14 * s * speedMul * CGFloat(dt)
             let dx = walkTarget - pos.x, dy = desktop ? walkTargetY - pos.y : 0
             let dist = hypot(dx, dy)
-            if dist <= step {
-                pos.x = walkTarget
-                if desktop { pos.y = walkTargetY; restY = pos.y }
-                setMode(.idle)
+            if dist <= step || (chasing && clock > chaseUntil) {
+                if dist <= step { pos.x = walkTarget; if desktop { pos.y = walkTargetY } }
+                if desktop { restY = pos.y }
+                let ran = speedMul > 1, chased = chasing
+                speedMul = 1; chasing = false
+                if chased && dist <= step {
+                    emote = .heart
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in if self?.emote == .heart { self?.emote = .none } }
+                }
+                if ran && Bool.random() { startHops(1) } else { setMode(.idle) }   // skid to a stop with a little hop
             } else {
                 pos.x += dx / dist * step
                 if desktop { pos.y += dy / dist * step; restY = pos.y }
                 if abs(dx) > 0.5 { facingRight = dx > 0 }
             }
+        case .spin:
+            if Int(modeTime / 0.15) != Int((modeTime - dt) / 0.15) { facingRight.toggle() }
+            if modeTime > 1.2 { setMode(.idle) }
+        case .look:
+            if Int(modeTime / 1.1) != Int((modeTime - dt) / 1.1) { facingRight.toggle() }
+            if modeTime > 3.3 || Date() < talkingUntil { setMode(.idle) }
         case .climb:
             if stayStill { break }
             if pos.y < climbTop {
@@ -497,10 +504,14 @@ final class PetController: NSObject {
             pos.y += vy * CGFloat(dt)
             pos.x += vx * CGFloat(dt)
             if vx != 0 { facingRight = vx > 0 }
+            let minAir = vf.minX - CGFloat(spriteX) * s, maxAir = vf.maxX - window.frame.width + CGFloat(spriteX) * s
+            if (pos.x <= minAir && vx < 0) || (pos.x >= maxAir && vx > 0) { vx = -vx * 0.8 }   // bounce off the screen edge
             if vy <= 0 && desktop {
                 let rest = restingY()
                 if pos.y <= rest {
-                    pos.y = rest; vx = 0
+                    pos.y = rest
+                    if hopsLeft > 0 { hopsLeft -= 1; vy = 120 * s / 4; break }   // boing, boing
+                    vx = 0
                     if vy < -260 * s / 4 { vy = -vy * 0.3 } else { vy = 0; setMode(.idle) }
                 }
             } else if vy <= 0 {
@@ -510,6 +521,7 @@ final class PetController: NSObject {
                                       .max(by: { $0.y < $1.y }) {
                     pos.y = standY(land)
                     standing = land
+                    if hopsLeft > 0 { hopsLeft -= 1; vy = 120 * s / 4; standing = nil; break }   // boing, boing
                     vx = 0
                     if vy < -260 * s / 4 && land.win == -1 { vy = -vy * 0.3; standing = nil } else { vy = 0; setMode(.idle) }
                 } else if pos.y < groundY() - 400 * s / 4 {   // fell past every surface (screen gap)
@@ -531,6 +543,76 @@ final class PetController: NSObject {
         if window.frame.origin != pos { window.setFrameOrigin(pos); onMoved?() }
         if bubble.isVisible { bubble.follow(spriteRect) }
         view.needsDisplay = true
+    }
+
+    // MARK: Play
+
+    /// "calm" | "normal" | "lively": how long the pet rests and how often it runs and jumps.
+    static var activity: Int {
+        switch Store.shared.state.activity { case "calm": return 0; case "lively": return 2; default: return 1 }
+    }
+
+    private func chooseActivity(vf: NSRect, s: CGFloat) {
+        //                walk run hop big spin look chase rest window-hop
+        let table: [[Int]] = [[30, 3, 4, 2, 3, 25, 2, 31, 6],    // calm
+                              [30, 15, 12, 8, 8, 12, 6, 9, 12],  // normal
+                              [24, 22, 16, 12, 10, 6, 9, 1, 14]] // lively
+        let w = table[PetController.activity]
+        var roll = Int.random(in: 0..<w.reduce(0, +)), pick = 0
+        while roll >= w[pick] { roll -= w[pick]; pick += 1 }
+        switch pick {
+        case 0: walkSomewhere(vf: vf, s: s, far: false, run: false)
+        case 1: walkSomewhere(vf: vf, s: s, far: true, run: true)
+        case 2: facingRight = Bool.random(); startHops(Int.random(in: 2...4))
+        case 3:
+            restY = pos.y; standing = nil
+            vy = 270 * s / 4; vx = (facingRight ? 1 : -1) * CGFloat.random(in: 40...90) * s / 4
+            setMode(.air); Sound.play("Bottle")
+        case 4: setMode(.spin)
+        case 5: setMode(.look)
+        case 6: chasing = true; chaseUntil = clock + 5; speedMul = 1.6; setMode(.walk)
+        case 8 where !desktop && Store.shared.state.roam && leash == nil:
+            if let p = hopCandidate() { hop(to: p) } else { walkSomewhere(vf: vf, s: s, far: false, run: false) }
+        default:
+            if Double.random(in: 0...1) < 0.3 { facingRight.toggle() }
+            setMode(.idle)
+        }
+    }
+
+    private func walkSomewhere(vf: NSRect, s: CGFloat, far: Bool, run: Bool) {
+        let w = window.frame.width
+        var minX = vf.minX - CGFloat(spriteX) * s, maxX = vf.maxX - w + CGFloat(spriteX) * s
+        if !desktop {   // on the floor or a window top: stay on that surface
+            let plat = standing ?? floorPlatform()
+            let half = CGFloat(spriteX + 12) * s
+            minX = max(minX, plat.minX + 8 * s - half); maxX = min(maxX, plat.maxX - 8 * s - half)
+        }
+        let range = standRange()
+        var minY = range.lowerBound, maxY = range.upperBound
+        if let c = leash {          // chat open: play near it
+            minX = max(minX, c.x - 300); maxX = min(maxX, c.x + 300)
+            minY = max(minY, c.y - 300); maxY = min(maxY, c.y + 300)
+        }
+        if minX > maxX { swap(&minX, &maxX) }
+        if minY > maxY { swap(&minY, &maxY) }
+        walkTarget = CGFloat.random(in: minX...maxX)
+        if far && abs(walkTarget - pos.x) < (maxX - minX) / 3 {   // runs go somewhere far
+            walkTarget = pos.x - minX > maxX - pos.x ? minX + CGFloat.random(in: 0...1) * (maxX - minX) / 4
+                                                     : maxX - CGFloat.random(in: 0...1) * (maxX - minX) / 4
+        }
+        walkTargetY = desktop ? CGFloat.random(in: minY...maxY) : pos.y
+        speedMul = run ? 2.6 : 1
+        facingRight = walkTarget > pos.x
+        setMode(.walk)
+    }
+
+    private func startHops(_ n: Int) {
+        restY = pos.y
+        hopsLeft = max(0, n - 1)
+        standing = nil
+        vy = 120 * CGFloat(scale) / 4
+        vx = (facingRight ? 1 : -1) * 35 * CGFloat(scale) / 4
+        setMode(.air)
     }
 
     private func hopCandidate() -> Platform? {
@@ -616,7 +698,8 @@ final class PetController: NSObject {
         switch mode {
         case .sleep: return Look.sleep
         case .walk: return Int(t * 6) % 2 == 0 ? Look.walk : Look.base
-        case .air, .drag: return Look.happy
+        case .air, .drag, .spin: return Look.happy
+        case .look: return t.truncatingRemainder(dividingBy: 1.1) < 0.12 ? Look.blink : Look.base
         default:
             if Date() < talkingUntil { return Int(t * 6) % 2 == 0 ? Look.talk : Look.base }
             if emote == .heart { return Look.happy }
@@ -630,6 +713,8 @@ final class PetController: NSObject {
         case .idle: return Int(clock * 2) % 2 == 0 ? 0 : 1
         case .walk: return Int(clock * 6) % 2 == 0 ? 0 : -1
         case .sleep: return Int(clock * 1.2) % 2 == 0 ? 0 : 1
+        case .look: return 1
+        case .spin: return Int(clock * 8) % 2 == 0 ? 0 : -1
         default: return 0
         }
     }

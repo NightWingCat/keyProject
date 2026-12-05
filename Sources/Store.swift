@@ -23,6 +23,7 @@ struct PetState: Codable {
     var moveRule = "floor"    // "floor" | "desktop" (walk anywhere on the desktop)
     var customLook: CustomLook?   // a look drawn by the AI instead of the dinosaur
     var showDecor = true      // growth decorations (scarf, wings, crown)
+    var activity = "normal"   // "calm" | "normal" | "lively"
 
     init() {}
 
@@ -50,6 +51,7 @@ struct PetState: Codable {
         moveRule = try c.decodeIfPresent(String.self, forKey: .moveRule) ?? d.moveRule
         customLook = try? c.decodeIfPresent(CustomLook.self, forKey: .customLook)
         showDecor = try c.decodeIfPresent(Bool.self, forKey: .showDecor) ?? d.showDecor
+        activity = try c.decodeIfPresent(String.self, forKey: .activity) ?? d.activity
     }
 }
 

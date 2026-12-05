@@ -129,10 +129,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pet = PetController()
         pet.onClick = { [weak self] in self?.toggleChat() }
         pet.menuProvider = { [weak self] in self?.buildMenu() ?? NSMenu() }
-        pet.onMoved = { [weak self] in
-            guard let self, self.chat.isOpen else { return }
-            self.chat.position(near: self.pet.spriteRect)
-        }
+        pet.onMoved = { }
         pet.onPetted = { [weak self] in
             guard let self else { return }
             let lines = ["헤헤, 간지러워!", "기분 좋아~ 🦖", "\(Companion.friend) 손 따뜻하다!", "더 쓰다듬어 줘!", "크앙~ 좋아!"]
@@ -154,7 +151,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.pet.emote = .none
             self?.chat.append(role: .system, "새 대화를 시작했어.")
         }
-        chat.onClose = { [weak self] in self?.pet.stayStill = false }
+        chat.onClose = { [weak self] in self?.pet.leash = nil }
         chat.onApproval = { [weak self] allow, always in self?.answerPermission(allow: allow, always: always) }
         chat.onChip = { [weak self] i in self?.chip(i) }
         chat.onChoice = { [weak self] i in self?.designChoice(i) }
@@ -197,7 +194,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 case "pet": self.pet.petted()
                 case "bond": self.store.state.bond = Int(arg) ?? 0; self.chat.refreshHeader()
                 case "grow": self.grew(Companion.addBond(.feed))
-                case "close": self.chat.close(); self.pet.stayStill = false
+                case "close": self.chat.close(); self.pet.leash = nil
                 case "snap":   // snapshot the chat panel and the pet into <arg>-chat.png / <arg>-pet.png
                     for (view, suffix) in [(self.chat.panel.contentView, "chat"), (self.pet.view as NSView?, "pet")] {
                         guard let v = view, let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { continue }
@@ -305,14 +302,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func toggleChat() {
         guard store.state.hatched else { return }
-        if chat.isOpen { chat.close(); pet.stayStill = false }
+        if chat.isOpen { chat.close(); pet.leash = nil }
         else { openChat() }
     }
 
     func openChat() {
         guard store.state.hatched else { pet.say("아직 알 속이에요… 톡톡 두드려 주세요!"); return }
         pet.wake()
-        pet.stayStill = true
+        pet.leash = pet.window.frame.origin      // keep playing, but near the chat
         pet.bubble.orderOut(nil)
         chat.open(near: pet.spriteRect)
         if store.state.friendName == nil {
@@ -620,6 +617,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let snd = item("효과음", #selector(menuSound)); snd.state = s.sound ? .on : .off
         let rm = item("창 위로 놀러 가기", #selector(menuRoam)); rm.state = s.roam ? .on : .off
         m.addItem(snd)
+        let act = NSMenuItem(title: "활발함", action: nil, keyEquivalent: "")
+        let asub = NSMenu()
+        for (i, (label, v)) in [("차분하게", "calm"), ("보통", "normal"), ("신나게", "lively")].enumerated() {
+            let it = item(label, #selector(menuActivity(_:)))
+            it.tag = i
+            it.state = s.activity == v ? .on : .off
+            asub.addItem(it)
+        }
+        act.submenu = asub
+        m.addItem(act)
         m.addItem(rm)
         let move = NSMenuItem(title: "이동 규칙", action: nil, keyEquivalent: "")
         let msub = NSMenu()
@@ -668,6 +675,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Speaker.speak("안녕! 나는 \(store.state.name)야.")
     }
     @objc func menuQuit() { NSApp.terminate(nil) }
+    @objc func menuActivity(_ sender: NSMenuItem) { store.state.activity = ["calm", "normal", "lively"][sender.tag] }
     @objc func menuMoveRule(_ sender: NSMenuItem) {
         let rule = sender.tag == 1 ? "desktop" : "floor"
         guard store.state.moveRule != rule else { return }

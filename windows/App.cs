@@ -49,7 +49,7 @@ public sealed class App : ApplicationContext
             pet.Emote = Emote.None;
             chat.Append(ChatForm.Role.System, "새 대화를 시작했어.");
         };
-        chat.OnChatClosed = () => pet.StayStill = false;
+        chat.OnChatClosed = () => pet.Leash = null;
         chat.OnApproval = AnswerPermission;
         chat.OnChip = Chip;
         chat.OnChoice = DesignChoice;
@@ -176,7 +176,7 @@ public sealed class App : ApplicationContext
     {
         if (!store.State.Hatched) { pet.Say("아직 알 속이에요… 톡톡 두드려 주세요!"); return; }
         pet.Wake();
-        pet.StayStill = true;
+        pet.Leash = new PointF(pet.SpriteRect.X, pet.SpriteRect.Y);   // keep playing, but near the chat
         pet.Bubble.Hide();
         chat.RefreshHeader();
         chat.OpenNear(pet.SpriteRect);
@@ -508,6 +508,13 @@ public sealed class App : ApplicationContext
         }
         m.Items.Add(voice);
         m.Items.Add(Item("효과음", () => store.Update(x => x.Sound = !x.Sound), s.Sound));
+        var act = new ToolStripMenuItem("활발함");
+        foreach (var (label, v) in new[] { ("차분하게", "calm"), ("보통", "normal"), ("신나게", "lively") })
+        {
+            string val = v;
+            act.DropDownItems.Add(Item(label, () => store.Update(x => x.Activity = val), s.Activity == v));
+        }
+        m.Items.Add(act);
         var move = new ToolStripMenuItem("이동 규칙");
         bool desktop = s.MoveRule == "desktop";
         move.DropDownItems.Add(Item("바닥 (작업 표시줄 위를 걸어요)", () => SetMoveRule("floor"), !desktop));

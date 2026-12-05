@@ -2,7 +2,7 @@ using System.Drawing;
 
 namespace DinoPet;
 
-public enum Mode { Egg, Hatching, Idle, Walk, Sleep, Drag, Air, Eat }
+public enum Mode { Egg, Hatching, Idle, Walk, Sleep, Drag, Air, Eat, Spin, Look }
 public enum Emote { None, Think, Bang, Heart, Sleep }
 
 /// The transparent always-on-top window the dinosaur lives in, plus its behaviour.
@@ -20,13 +20,18 @@ public sealed class PetForm : Form
     public Mode Mode { get; private set; } = Mode.Idle;
     public Emote Emote = Emote.None;
     public DateTime TalkingUntil = DateTime.MinValue;
-    public bool StayStill;
+    public bool StayStill;          // (kept for compatibility; the pet now keeps playing while the chat is open)
+    /// While the chat is open the pet plays within ~300 px of this point (screen px, window origin).
+    public PointF? Leash;
 
     double px, py;              // window top-left (screen px)
     double vx, vy;
     bool facingRight = true;
     double modeTime, idleFor = 3, walkTarget, clock;
     double walkTargetY;         // desktop rule: walks in 2D toward (walkTarget, walkTargetY)
+    double speedMul = 1;        // 1 = walk, ~2.6 = run
+    int hopsLeft;               // bouncy hop series
+    bool chasing; double chaseUntil;
     double restY = double.NaN;  // desktop rule: the height the dino stands at
     DateTime lastInteraction = DateTime.Now;
     double celebrateUntil, lastPet = -10;
@@ -135,10 +140,10 @@ public sealed class PetForm : Form
 
     public void Petted()
     {
-        if (!(Mode is Mode.Idle or Mode.Walk or Mode.Sleep) || clock - lastPet <= 3) return;
+        if (!(Mode is Mode.Idle or Mode.Walk or Mode.Sleep or Mode.Look or Mode.Spin) || clock - lastPet <= 3) return;
         lastPet = clock;
         lastInteraction = DateTime.Now;
-        if (Mode is Mode.Sleep or Mode.Walk) SetMode(Mode.Idle);
+        if (Mode is Mode.Sleep or Mode.Walk or Mode.Look or Mode.Spin) { chasing = false; speedMul = 1; SetMode(Mode.Idle); }
         Emote = Emote.Heart;
         After(1800, () => { if (Emote == Emote.Heart) Emote = Emote.None; });
         OnPetted?.Invoke();
@@ -184,10 +189,11 @@ public sealed class PetForm : Form
     public void Jump(double v)
     {
         if (Mode != Mode.Air) restY = py;   // desktop rule: land back where it jumped from
+        hopsLeft = 0;
         vy = v * S / 4; vx = 0; SetMode(Mode.Air);
     }
     public void Wake() { if (Mode == Mode.Sleep) SetMode(Mode.Idle); lastInteraction = DateTime.Now; }
-    public void ForceSleep() { if (Mode is Mode.Idle or Mode.Walk) SetMode(Mode.Sleep); }
+    public void ForceSleep() { if (Mode is Mode.Idle or Mode.Walk or Mode.Look or Mode.Spin) { chasing = false; speedMul = 1; SetMode(Mode.Sleep); } }
 
     public void ResetToEgg()
     {
@@ -211,7 +217,7 @@ public sealed class PetForm : Form
     {
         Mode = m;
         modeTime = 0;
-        if (m == Mode.Idle) idleFor = 2 + rng.NextDouble() * 4;
+        if (m == Mode.Idle) idleFor = Activity switch { 0 => 3 + rng.NextDouble() * 4, 2 => 0.4 + rng.NextDouble(), _ => 1 + rng.NextDouble() * 2 };
     }
 
     // MARK: Mouse
@@ -309,47 +315,32 @@ public sealed class PetForm : Form
                 break;
 
             case Mode.Idle:
-                if (StayStill) { modeTime = 0; break; }
-                if ((DateTime.Now - lastInteraction).TotalSeconds > 120 && Emote == Emote.None) { SetMode(Mode.Sleep); break; }
-                if (modeTime > idleFor)
-                {
-                    double r = rng.NextDouble();
-                    if (r < 0.6)
-                    {
-                        double minX = wa.Left - SpriteX * s, maxX = wa.Right - W + SpriteX * s;
-                        walkTarget = minX + rng.NextDouble() * (maxX - minX);
-                        if (Desktop)
-                        {
-                            var (top, bottom) = StandRange();
-                            // short-ish strolls: stay within ~40% of the screen height from here
-                            double reach = wa.Height * 0.4;
-                            double lo = Math.Max(top, py - reach), hi = Math.Min(bottom, py + reach);
-                            walkTargetY = lo + rng.NextDouble() * Math.Max(0, hi - lo);
-                        }
-                        else walkTargetY = py;
-                        facingRight = walkTarget > px;
-                        SetMode(Mode.Walk);
-                    }
-                    else
-                    {
-                        if (rng.NextDouble() < 0.3) facingRight = !facingRight;
-                        SetMode(Mode.Idle);
-                    }
-                }
+                if (DateTime.Now < TalkingUntil) { modeTime = 0; break; }          // pause only while talking
+                if ((DateTime.Now - lastInteraction).TotalMinutes > 10 && Emote == Emote.None) { SetMode(Mode.Sleep); break; }
+                if (modeTime > idleFor) ChooseActivity(wa, s, W);
                 break;
 
             case Mode.Walk:
             {
-                if (StayStill) { SetMode(Mode.Idle); break; }
-                double step = 9 * s * dt;
+                if (DateTime.Now < TalkingUntil) { chasing = false; SetMode(Mode.Idle); break; }
+                if (chasing)
+                {
+                    var c = Cursor.Position;
+                    walkTarget = Math.Max(wa.Left - SpriteX * s, Math.Min(c.X - (SpriteX + 12) * s, wa.Right - W + SpriteX * s));
+                    if (Desktop) { var (top, bottom) = StandRange(); walkTargetY = Math.Max(top, Math.Min(c.Y - (SpriteY + 22) * s, bottom)); }
+                }
+                double step = 14 * s * speedMul * dt;
                 double dx = walkTarget - px, dy = Desktop ? walkTargetY - py : 0;
                 double dist = Math.Sqrt(dx * dx + dy * dy);
-                if (dist <= step)
+                if (dist <= step || (chasing && clock > chaseUntil))
                 {
-                    px = walkTarget;
-                    if (Desktop) py = walkTargetY;
+                    if (dist <= step) { px = walkTarget; if (Desktop) py = walkTargetY; }
                     restY = py;
-                    SetMode(Mode.Idle);
+                    bool ran = speedMul > 1, chased = chasing;
+                    speedMul = 1; chasing = false;
+                    if (chased && dist <= step) { Emote = Emote.Heart; After(1500, () => { if (Emote == Emote.Heart) Emote = Emote.None; }); }
+                    if (ran && rng.NextDouble() < 0.5) StartHops(1);       // skid to a stop with a little hop
+                    else SetMode(Mode.Idle);
                 }
                 else
                 {
@@ -359,6 +350,16 @@ public sealed class PetForm : Form
                 }
                 break;
             }
+
+            case Mode.Spin:
+                if ((int)(modeTime / 0.15) != (int)((modeTime - dt) / 0.15)) facingRight = !facingRight;
+                if (modeTime > 1.2) SetMode(Mode.Idle);
+                break;
+
+            case Mode.Look:
+                if ((int)(modeTime / 1.1) != (int)((modeTime - dt) / 1.1)) facingRight = !facingRight;
+                if (modeTime > 3.3 || DateTime.Now < TalkingUntil) SetMode(Mode.Idle);
+                break;
 
             case Mode.Sleep:
                 if (Emote != Emote.None && Emote != Emote.Sleep) SetMode(Mode.Idle);
@@ -372,10 +373,13 @@ public sealed class PetForm : Form
                 py -= vy * dt;
                 px += vx * dt;
                 if (vx != 0) facingRight = vx > 0;
+                double minAir = wa.Left - SpriteX * s, maxAir = wa.Right - W + SpriteX * s;
+                if ((px <= minAir && vx < 0) || (px >= maxAir && vx > 0)) vx = -vx * 0.8;   // bounce off the screen edge
                 double ground = RestY();
                 if (vy <= 0 && py >= ground)
                 {
                     py = ground;
+                    if (hopsLeft > 0) { hopsLeft--; vy = 120.0 * s / 4; break; }   // boing, boing
                     vx = 0;
                     if (vy < -260.0 * s / 4) vy = -vy * 0.3;      // bounce
                     else { vy = 0; SetMode(Mode.Idle); }
@@ -393,6 +397,67 @@ public sealed class PetForm : Form
         Render();
         if (Bubble.Visible) Bubble.Follow(SpriteRect);
         OnMoved?.Invoke();
+    }
+
+    // MARK: Play
+
+    /// "calm" | "normal" | "lively": how long the pet rests and how often it runs and jumps.
+    static int Activity => Store.Shared.State.Activity switch { "calm" => 0, "lively" => 2, _ => 1 };
+
+    void ChooseActivity(Rectangle wa, int s, double W)
+    {
+        int a = Activity;
+        // weights:            walk run hop big spin look chase rest
+        int[][] table =
+        {
+            new[] { 30,  3,  4,  2,  3, 25,  2, 31 },   // calm
+            new[] { 30, 15, 12,  8,  8, 12,  6,  9 },   // normal
+            new[] { 24, 22, 16, 12, 10,  6,  9,  1 },   // lively
+        };
+        var w = table[a];
+        int roll = rng.Next(w.Sum()), pick = 0;
+        while (roll >= w[pick]) { roll -= w[pick]; pick++; }
+        switch (pick)
+        {
+            case 0: WalkTo(wa, s, W, far: false, run: false); break;
+            case 1: WalkTo(wa, s, W, far: true, run: true); break;
+            case 2: facingRight = rng.Next(2) == 0; StartHops(2 + rng.Next(3)); break;
+            case 3: restY = py; vy = 270.0 * s / 4; vx = (facingRight ? 1 : -1) * (40 + rng.Next(50)) * s / 4.0; SetMode(Mode.Air); break;
+            case 4: SetMode(Mode.Spin); break;
+            case 5: SetMode(Mode.Look); break;
+            case 6: chasing = true; chaseUntil = clock + 5; speedMul = 1.6; SetMode(Mode.Walk); break;
+            default: if (rng.NextDouble() < 0.3) facingRight = !facingRight; SetMode(Mode.Idle); break;
+        }
+    }
+
+    void WalkTo(Rectangle wa, int s, double W, bool far, bool run)
+    {
+        double minX = wa.Left - SpriteX * s, maxX = wa.Right - W + SpriteX * s;
+        var (top, bottom) = StandRange();
+        double minY = top, maxY = bottom;
+        if (Leash is PointF c)                      // chat open: play near it
+        {
+            minX = Math.Max(minX, c.X - 300); maxX = Math.Min(maxX, c.X + 300);
+            minY = Math.Max(minY, c.Y - 300); maxY = Math.Min(maxY, c.Y + 300);
+            if (minX > maxX) (minX, maxX) = (maxX, minX);
+            if (minY > maxY) (minY, maxY) = (maxY, minY);
+        }
+        walkTarget = minX + rng.NextDouble() * (maxX - minX);
+        if (far && Math.Abs(walkTarget - px) < (maxX - minX) / 3)           // runs go somewhere far
+            walkTarget = px - minX > maxX - px ? minX + rng.NextDouble() * (maxX - minX) / 4 : maxX - rng.NextDouble() * (maxX - minX) / 4;
+        walkTargetY = Desktop ? minY + rng.NextDouble() * Math.Max(0, maxY - minY) : py;
+        speedMul = run ? 2.6 : 1;
+        facingRight = walkTarget > px;
+        SetMode(Mode.Walk);
+    }
+
+    void StartHops(int n)
+    {
+        restY = py;
+        hopsLeft = Math.Max(0, n - 1);
+        vy = 120.0 * S / 4;
+        vx = (facingRight ? 1 : -1) * 35.0 * S / 4;
+        SetMode(Mode.Air);
     }
 
     Point lastOrigin;
@@ -490,7 +555,8 @@ public sealed class PetForm : Form
         {
             case Mode.Sleep: return Look.Sleep;
             case Mode.Walk: return (int)(t * 6) % 2 == 0 ? Look.Walk : Look.Base;
-            case Mode.Air: case Mode.Drag: return Look.Happy;
+            case Mode.Air: case Mode.Drag: case Mode.Spin: return Look.Happy;
+            case Mode.Look: return t % 1.1 < 0.12 ? Look.Blink : Look.Base;
             default:
                 if (DateTime.Now < TalkingUntil) return (int)(t * 6) % 2 == 0 ? Look.Talk : Look.Base;
                 if (Emote == Emote.Heart) return Look.Happy;
@@ -503,6 +569,8 @@ public sealed class PetForm : Form
         Mode.Idle => (int)(clock * 2) % 2 == 0 ? 0 : 1,
         Mode.Walk => (int)(clock * 6) % 2 == 0 ? 0 : -1,
         Mode.Sleep => (int)(clock * 1.2) % 2 == 0 ? 0 : 1,
+        Mode.Look => 1,
+        Mode.Spin => (int)(clock * 8) % 2 == 0 ? 0 : -1,
         _ => 0,
     };
 
