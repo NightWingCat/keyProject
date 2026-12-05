@@ -568,13 +568,13 @@ final class PetController: NSObject {
                 out += sparkles(phase: m - 1.0)
             } else if m < 2.9 {
                 let k = (m - 1.25) / 1.65
-                out.append(Layer(grid: Int(m * 3) % 4 == 0 ? Sprites.dinoBlink : Sprites.dino, x: spriteX, y: spriteY + 3))
+                out.append(Layer(grid: Int(m * 3) % 4 == 0 ? Look.blink : Look.base, x: spriteX, y: spriteY + 3))
                 out.append(Layer(grid: Sprites.eggBottom, x: spriteX, y: spriteY))
                 out.append(Layer(grid: Sprites.eggTop, x: spriteX - k * 9, y: spriteY - k * 14, alpha: CGFloat(max(0, 1 - k * 1.1))))
                 if m < 1.6 { out += sparkles(phase: m - 1.0) }
             } else {
                 let k = min(1, (m - 2.9) / 0.6)
-                out.append(Layer(grid: Sprites.dinoHappy, x: spriteX, y: spriteY + 3 * (1 - k)))
+                out.append(Layer(grid: Look.happy, x: spriteX, y: spriteY + 3 * (1 - k)))
                 out.append(Layer(grid: Sprites.eggBottomLeft, x: spriteX - k * 6, y: spriteY + k * 2, alpha: CGFloat(1 - k)))
                 out.append(Layer(grid: Sprites.eggBottomRight, x: spriteX + k * 6, y: spriteY + k * 2, alpha: CGFloat(1 - k)))
             }
@@ -584,12 +584,12 @@ final class PetController: NSObject {
             let mouthX = spriteX + 19, mouthY = spriteY + 6
             if m < 0.7 {
                 let k = m / 0.7
-                out.append(Layer(grid: Sprites.dressed(Sprites.dinoTalk, stage: Companion.stage.level), x: spriteX, y: spriteY))
+                out.append(Layer(grid: Look.dressed(Look.talk, stage: Companion.stage.level), x: spriteX, y: spriteY))
                 out.append(Layer(grid: Sprites.apple, x: mouthX, y: -9 + (mouthY + 9) * k))
             } else {
                 let chew = Int(m * 6) % 2 == 0
-                let base = chew ? Sprites.dinoTalk : Sprites.dinoHappy
-                out.append(Layer(grid: Sprites.dressed(base, stage: Companion.stage.level), x: spriteX, y: spriteY + (chew ? 0 : 1)))
+                let base = chew ? Look.talk : Look.happy
+                out.append(Layer(grid: Look.dressed(base, stage: Companion.stage.level), x: spriteX, y: spriteY + (chew ? 0 : 1)))
                 let eaten = min(1, (m - 0.7) / 1.6)
                 let rows = Int(Double(Sprites.apple.h) * eaten)
                 let left = Sprites.apple.filtered { x, _ in x >= rows }
@@ -599,11 +599,11 @@ final class PetController: NSObject {
             return out
         case .climb:
             let moving = pos.y < climbTop
-            let base = moving && Int(t * 6) % 2 == 0 ? Sprites.dinoWalk : (moving ? Sprites.dino : Sprites.dinoHappy)
-            let g = Sprites.dressed(base, stage: Companion.stage.level).rotatedCCW()
+            let base = moving && Int(t * 6) % 2 == 0 ? Look.walk : (moving ? Look.base : Look.happy)
+            let g = Look.dressed(base, stage: Companion.stage.level).rotatedCCW()
             out.append(Layer(grid: g, x: spriteX, y: spriteY, flip: !climbRight))
         default:
-            out.append(Layer(grid: Sprites.dressed(dinoFrame(), stage: Companion.stage.level),
+            out.append(Layer(grid: Look.dressed(dinoFrame(), stage: Companion.stage.level),
                              x: spriteX, y: spriteY + bob(), flip: !facingRight))
         }
         out += emoteLayers()
@@ -614,14 +614,14 @@ final class PetController: NSObject {
     private func dinoFrame() -> Grid {
         let t = clock
         switch mode {
-        case .sleep: return Sprites.dinoSleep
-        case .walk: return Int(t * 6) % 2 == 0 ? Sprites.dinoWalk : Sprites.dino
-        case .air, .drag: return Sprites.dinoHappy
+        case .sleep: return Look.sleep
+        case .walk: return Int(t * 6) % 2 == 0 ? Look.walk : Look.base
+        case .air, .drag: return Look.happy
         default:
-            if Date() < talkingUntil { return Int(t * 6) % 2 == 0 ? Sprites.dinoTalk : Sprites.dino }
-            if emote == .heart { return Sprites.dinoHappy }
+            if Date() < talkingUntil { return Int(t * 6) % 2 == 0 ? Look.talk : Look.base }
+            if emote == .heart { return Look.happy }
             let blink = t.truncatingRemainder(dividingBy: 3.7) < 0.15
-            return blink ? Sprites.dinoBlink : Sprites.dino
+            return blink ? Look.blink : Look.base
         }
     }
 

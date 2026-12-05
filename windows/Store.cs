@@ -25,6 +25,18 @@ public sealed class PetState
     public int ChatBondToday { get; set; }
     public string LastVisitDay { get; set; } = "";
     public string MoveRule { get; set; } = "floor";   // "floor" | "desktop"
+    public CustomLook CustomLook { get; set; }          // a look drawn by the AI instead of the dinosaur
+    public bool ShowDecor { get; set; } = true;          // growth decorations (scarf, wings, crown)
+}
+
+/// A look drawn by the AI: 24 rows of 24 palette characters per frame (same keys as macOS).
+public sealed class CustomLook
+{
+    public string Name { get; set; } = "";
+    public List<string> Base { get; set; } = new();
+    public List<string> Blink { get; set; } = new();
+    public List<string> Walk { get; set; } = new();
+    public List<string> Talk { get; set; } = new();
 }
 
 /// Saves the pet to %APPDATA%\DinoPet\state.json (same keys as the macOS state file).

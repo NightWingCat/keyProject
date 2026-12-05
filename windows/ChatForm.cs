@@ -11,6 +11,10 @@ public sealed class ChatForm : Form
     public Action OnStop, OnNewChat, OnChatClosed;
     public Action<bool, bool> OnApproval;     // allow, always
     public Action<int> OnChip;
+    public Action<int> OnChoice;              // 0 = apply, 1 = cancel, 2 = again
+    public Action<byte[]> OnImage;            // an image dropped or pasted for "외형 바꾸기"
+    bool choiceMode;
+    Button allowBtn, alwaysBtn, denyBtn;
 
     public static readonly string[] Chips = { "📖 이야기", "❓ 퀴즈", "🔤 끝말잇기", "🍎 밥 주기" };
 
@@ -74,12 +78,12 @@ public sealed class ChatForm : Form
         approvalLabel.Dock = DockStyle.Fill;
         approvalLabel.ForeColor = Color.White;
         var approveRow = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 36, FlowDirection = FlowDirection.LeftToRight, BackColor = Color.Transparent };
-        var allow = new Button(); Style(allow, "허용", Green); allow.Width = 70;
-        var always = new Button(); Style(always, "이 대화에서 항상", Chip); always.Width = 130;
-        var deny = new Button(); Style(deny, "거부", Red); deny.Width = 70;
-        allow.Click += (_, _) => OnApproval?.Invoke(true, false);
-        always.Click += (_, _) => OnApproval?.Invoke(true, true);
-        deny.Click += (_, _) => OnApproval?.Invoke(false, false);
+        var allow = allowBtn = new Button(); Style(allow, "허용", Green); allow.Width = 70;
+        var always = alwaysBtn = new Button(); Style(always, "이 대화에서 항상", Chip); always.Width = 130;
+        var deny = denyBtn = new Button(); Style(deny, "거부", Red); deny.Width = 70;
+        allow.Click += (_, _) => Choose(0, () => OnApproval?.Invoke(true, false));
+        always.Click += (_, _) => Choose(2, () => OnApproval?.Invoke(true, true));
+        deny.Click += (_, _) => Choose(1, () => OnApproval?.Invoke(false, false));
         approveRow.Controls.AddRange(new Control[] { allow, always, deny });
         approval.Controls.Add(approvalLabel);
         approval.Controls.Add(approveRow);
@@ -107,6 +111,12 @@ public sealed class ChatForm : Form
         input.KeyDown += (_, e) =>
         {
             if (e.KeyCode == Keys.Enter && !e.Shift) { e.SuppressKeyPress = true; SendTapped(); }
+            if (e.KeyCode == Keys.V && e.Control && Clipboard.ContainsImage())   // paste a picture → 외형 바꾸기
+            {
+                e.SuppressKeyPress = true;
+                using var img = Clipboard.GetImage();
+                if (img != null) OnImage?.Invoke(Designer.PngData(img));
+            }
         };
         Style(mic, "🎤", Purple); mic.Dock = DockStyle.Right; mic.Width = 40;
         mic.Click += (_, _) => { input.Focus(); Native.VoiceTyping(); };
@@ -120,7 +130,46 @@ public sealed class ChatForm : Form
         row.Controls.Add(send);
         Controls.Add(row);
 
+        // drop an image file anywhere on the chat → 외형 바꾸기
+        EnableDrop(this);
         RefreshHeader();
+    }
+
+    void EnableDrop(Control c)
+    {
+        c.AllowDrop = true;
+        c.DragEnter += (_, e) => e.Effect = ImageFrom(e.Data, peek: true) ? DragDropEffects.Copy : DragDropEffects.None;
+        c.DragDrop += (_, e) => { if (DroppedImage(e.Data) is byte[] png) OnImage?.Invoke(png); };
+        foreach (Control child in c.Controls) EnableDrop(child);
+    }
+
+    static bool ImageFrom(IDataObject d, bool peek) =>
+        d.GetDataPresent(DataFormats.Bitmap) ||
+        (d.GetData(DataFormats.FileDrop) is string[] files && files.Any(f => Designer.ImageExtensions.Contains(Path.GetExtension(f).ToLowerInvariant())));
+
+    static byte[] DroppedImage(IDataObject d)
+    {
+        if (d.GetData(DataFormats.FileDrop) is string[] files)
+            foreach (var f in files)
+                if (Designer.ImageExtensions.Contains(Path.GetExtension(f).ToLowerInvariant())) return Designer.PngDataFromFile(f);
+        if (d.GetData(DataFormats.Bitmap) is Image img) return Designer.PngData(img);
+        return null;
+    }
+
+    void Choose(int i, Action approval)
+    {
+        bool wasChoice = choiceMode;
+        HideApproval();
+        if (wasChoice) OnChoice?.Invoke(i); else approval();
+    }
+
+    /// "이 모습으로 바꿀까?" [적용] [다시 그려 줘] [취소]
+    public void ShowChoice(string text)
+    {
+        choiceMode = true;
+        approvalLabel.Text = text;
+        allowBtn.Text = "적용"; alwaysBtn.Text = "다시 그려 줘"; denyBtn.Text = "취소";
+        approval.Visible = true;
     }
 
     static void Style(Button b, string text, Color c)
@@ -221,9 +270,11 @@ public sealed class ChatForm : Form
 
     public void ShowApproval(string tool, string summary)
     {
+        choiceMode = false;
+        allowBtn.Text = "허용"; alwaysBtn.Text = "이 대화에서 항상"; denyBtn.Text = "거부";
         approvalLabel.Text = $"공룡이 이걸 해도 될까요?\n[{tool}] {summary}";
         approval.Visible = true;
     }
 
-    public void HideApproval() => approval.Visible = false;
+    public void HideApproval() { approval.Visible = false; choiceMode = false; }
 }

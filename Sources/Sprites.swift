@@ -34,6 +34,22 @@ enum Palette {
         "A": hexColor(0x4FB3B0), // wing shade
         "Y": hexColor(0xC98A12), // crown shade
         "n": hexColor(0x6B4A2B), // stem
+        // extra colours for custom looks drawn by the AI (Designer)
+        "B": hexColor(0x3B82F6), // blue
+        "U": hexColor(0x93C5FD), // light blue
+        "N": hexColor(0x1E3A8A), // navy
+        "C": hexColor(0x22D3EE), // cyan
+        "E": hexColor(0x10B981), // emerald
+        "P": hexColor(0x8B5CF6), // purple
+        "V": hexColor(0xD8B4FE), // lavender
+        "M": hexColor(0xEC4899), // magenta
+        "I": hexColor(0xFBCFE8), // light pink
+        "O": hexColor(0xF97316), // orange
+        "S": hexColor(0xFDE68A), // cream
+        "T": hexColor(0xD2A679), // tan
+        "W": hexColor(0x8B5A2B), // brown
+        "G": hexColor(0x9CA3AF), // gray
+        "D": hexColor(0x4B5563), // dark gray
     ]
 }
 
@@ -356,7 +372,7 @@ func renderImage(_ layers: [Layer], canvasW: Int, canvasH: Int, scale: CGFloat, 
 }
 
 func statusBarImage() -> NSImage {
-    let rep = renderImage([Layer(grid: Sprites.dino, x: 0, y: 0)], canvasW: 24, canvasH: 24, scale: 2)
+    let rep = renderImage([Layer(grid: Look.base, x: 0, y: 0)], canvasW: 24, canvasH: 24, scale: 2)
     let img = NSImage(size: NSSize(width: 20, height: 20))
     img.addRepresentation(rep)
     return img

@@ -50,6 +50,17 @@ if cli.contains("--selftest") {
     check("stage 3", Companion.stage(for: 999).level == 3)
     let old = try! JSONDecoder.iso.decode(PetState.self, from: Data(#"{"hatched":true,"name":"디노","scale":4,"sound":true,"bornAt":"2026-12-02T14:51:07Z"}"#.utf8))
     check("old state decodes, keeps hatched", old.hatched && old.kidMode && old.bond == 0 && old.bornAt != nil)
+    // custom look: grid validation and save/load
+    let good = Array(repeating: String(repeating: ".", count: 24), count: 10) + Array(repeating: "...oooooooooooooooooo...", count: 14)
+    check("grid ok", Designer.validate(["name": "네모", "base": good]) != nil)
+    check("grid wrong size rejected", Designer.validate(["base": Array(good.prefix(20))]) == nil)
+    check("grid off by one padded", Designer.validate(["base": Array(good.prefix(23))])?.base.count == 24)
+    check("grid bad char rejected", Designer.validate(["base": good.map { $0.replacingOccurrences(of: "o", with: "@") }]) == nil)
+    check("grid empty rejected", Designer.validate(["base": Array(repeating: String(repeating: ".", count: 24), count: 24)]) == nil)
+    check("reply with text around JSON parses", Designer.parse("여기 있어!\n{\"name\":\"네모\",\"base\":\(String(data: try! JSONSerialization.data(withJSONObject: good), encoding: .utf8)!)}\n끝") != nil)
+    var st = PetState(); st.customLook = Designer.validate(["name": "네모", "base": good])
+    let back = try! JSONDecoder.iso.decode(PetState.self, from: JSONEncoder.iso.encode(st))
+    check("custom look save/load", back.customLook == st.customLook && back.customLook?.name == "네모")
     exit(fails == 0 ? 0 : 1)
 }
 
@@ -68,6 +79,16 @@ if let i = cli.firstIndex(of: "--brain-test"), i + 1 < cli.count {
         }
     }
     b.send(cli[i + 1])
+    RunLoop.main.run()
+}
+
+// Headless check of the AI designer: prints the drawn base frame.
+if let i = cli.firstIndex(of: "--design-test"), i + 1 < cli.count {
+    let image = i + 2 < cli.count ? Designer.pngData(fromFile: cli[i + 2]) : nil
+    Designer.generate(description: cli[i + 1], image: image) { look, err in
+        if let look { print("NAME", look.name); look.base.forEach { print($0) }; exit(0) }
+        print("FAIL", err ?? ""); exit(1)
+    }
     RunLoop.main.run()
 }
 
@@ -117,6 +138,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         chat.onClose = { [weak self] in self?.pet.stayStill = false }
         chat.onApproval = { [weak self] allow, always in self?.answerPermission(allow: allow, always: always) }
         chat.onChip = { [weak self] i in self?.chip(i) }
+        chat.onChoice = { [weak self] i in self?.designChoice(i) }
+        chat.onDropImage = { [weak self] data in self?.startDesign(description: nil, image: data) }
+        Look.refresh()
 
         brain.onEvent = { [weak self] e in self?.handle(e) }
 
@@ -305,6 +329,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             chat.refreshHeader()
             return
         }
+        if Designer.isRequest(text) { startDesign(description: text, image: nil); return }
         grew(Companion.addBond(.chat))
         pet.emote = .think
         chat.setBusy(true)
@@ -370,6 +395,103 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         chat.append(role: .system, allow ? "→ 허용했어" + (always ? " (이 대화 동안 \(p.tool) 항상 허용)" : "") : "→ 거부했어")
     }
 
+    // MARK: Custom look (drawn by the AI)
+
+    private var designing = false
+    private var lastDesign: (String?, Data?)?
+
+    func startDesign(description: String?, image: Data?) {
+        guard store.state.hatched else { pet.say("먼저 알에서 나와야 해요!"); return }
+        guard !designing else { chat.append(role: .system, "지금 그리는 중이야. 조금만 기다려 줘!"); return }
+        designing = true
+        lastDesign = (description, image)
+        if !chat.isOpen { openChat() }
+        chat.hideApproval()
+        chat.append(role: .system, "🎨 새 모습을 그리는 중… (30초쯤 걸려요)")
+        pet.emote = .think
+        Designer.generate(description: description, image: image) { [weak self] look, error in
+            guard let self else { return }
+            self.designing = false
+            self.pet.emote = .none
+            guard let look else {
+                self.dinoSays("지금은 그림을 못 그렸어, 다시 해 볼까?")
+                if let error, !error.isEmpty { self.chat.append(role: .error, error) }
+                self.chat.showChoice("다시 그려 볼까?")
+                Look.preview = nil
+                return
+            }
+            Look.preview = look              // the pet shows it right away as a preview
+            self.pet.view.needsDisplay = true
+            self.dinoSays("짜잔! '\(look.name)' 모습이야. 어때?")
+            self.chat.showChoice("이 모습으로 바꿀까?")
+        }
+    }
+
+    private func designChoice(_ i: Int) {
+        switch i {
+        case 0:   // apply
+            guard let look = Look.preview else { if let d = lastDesign { startDesign(description: d.0, image: d.1) }; return }
+            store.state.customLook = look
+            Look.preview = nil
+            statusItem.button?.image = statusBarImage()
+            statusItem.button?.image?.size = NSSize(width: 20, height: 20)
+            pet.celebrate()
+            dinoSays("이제 이 모습으로 지낼게! 🎨")
+        case 2:   // again
+            Look.preview = nil
+            if let d = lastDesign { startDesign(description: d.0, image: d.1) }
+        default:  // cancel
+            Look.preview = nil
+            chat.append(role: .system, "원래 모습 그대로 있을게.")
+        }
+        pet.view.needsDisplay = true
+    }
+
+    @objc func menuDesign() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "🎨 외형 바꾸기"
+        alert.informativeText = "어떤 모습이 좋아? 글로 쓰거나 그림을 골라 줘.\n(예: 파란 고양이, 노란 병아리, 꼬마 로봇)\n대화창에 그림을 끌어다 놓아도 돼요."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        field.placeholderString = "원하는 모습"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "만들기")
+        alert.addButton(withTitle: "그림 파일 고르기…")
+        alert.addButton(withTitle: "클립보드 그림 쓰기")
+        alert.addButton(withTitle: "취소")
+        alert.window.initialFirstResponder = field
+        let text = { field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) }
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            guard !text().isEmpty else { return }
+            startDesign(description: text(), image: nil)
+        case .alertSecondButtonReturn:
+            let open = NSOpenPanel()
+            open.allowedContentTypes = [.image]
+            open.allowsMultipleSelection = false
+            guard open.runModal() == .OK, let url = open.url, let data = Designer.pngData(fromFile: url.path) else { return }
+            startDesign(description: text().isEmpty ? nil : text(), image: data)
+        case .alertThirdButtonReturn:
+            guard let img = NSImage(pasteboard: .general), let data = Designer.pngData(img) else {
+                pet.say("클립보드에 그림이 없어요!", duration: 3, speak: false); return
+            }
+            startDesign(description: text().isEmpty ? nil : text(), image: data)
+        default: break
+        }
+    }
+
+    @objc func menuDinoLook() {
+        store.state.customLook = nil
+        Look.preview = nil
+        Look.refresh()
+        statusItem.button?.image = statusBarImage()
+        statusItem.button?.image?.size = NSSize(width: 20, height: 20)
+        pet.view.needsDisplay = true
+        pet.say("다시 공룡이 됐어! 크앙! 🦖", duration: 3)
+    }
+
+    @objc func menuDecor() { store.state.showDecor.toggle(); pet.view.needsDisplay = true }
+
     // MARK: Menus
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -433,6 +555,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         move.submenu = msub
         m.addItem(move)
+        m.addItem(.separator())
+        m.addItem(item("🎨 외형 바꾸기…", #selector(menuDesign)))
+        if s.customLook != nil { m.addItem(item("🦖 공룡으로 되돌리기", #selector(menuDinoLook))) }
+        let decor = item("성장 장식 보이기 (목도리·날개·왕관)", #selector(menuDecor)); decor.state = s.showDecor ? .on : .off
+        m.addItem(decor)
         m.addItem(.separator())
         let mode = item(s.kidMode ? "🖥️ 컴퓨터 조작 켜기 (보호자 확인)…" : "✅ 컴퓨터 조작 켜짐 — 끄기", #selector(menuMode))
         m.addItem(mode)

@@ -35,6 +35,24 @@ static class SelfTest
         Check("stage 3", Companion.StageFor(999).Level == 3);
         Check("dino sprite 24x24", Sprites.Dino.W == 24 && Sprites.Dino.H == 24);
         Check("dressed stage 3 has crown", Sprites.Dressed(Sprites.Dino, 3)[13, 0] == 'y');
+        // custom look: grid validation and save/load
+        var good = Enumerable.Repeat(new string('.', 24), 10).Concat(Enumerable.Repeat("...oooooooooooooooooo...", 14)).ToList();
+        System.Text.Json.Nodes.JsonObject Obj(IEnumerable<string> rows) => new()
+        {
+            ["name"] = "네모", ["base"] = new System.Text.Json.Nodes.JsonArray(rows.Select(r => (System.Text.Json.Nodes.JsonNode)r).ToArray()),
+        };
+        Check("grid ok", Designer.Validate(Obj(good)) != null);
+        Check("grid wrong size rejected", Designer.Validate(Obj(good.Take(20))) == null);
+        Check("grid off by one padded", Designer.Validate(Obj(good.Take(23)))?.Base.Count == 24);
+        Check("grid bad char rejected", Designer.Validate(Obj(good.Select(r => r.Replace('o', '@')))) == null);
+        Check("grid empty rejected", Designer.Validate(Obj(Enumerable.Repeat(new string('.', 24), 24))) == null);
+        Check("reply with text around JSON parses", Designer.Parse("여기 있어!\n" + Obj(good).ToJsonString() + "\n끝") != null);
+        var look = Designer.Validate(Obj(good));
+        var json = System.Text.Json.JsonSerializer.Serialize(new PetState { CustomLook = look },
+            new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase });
+        var back = System.Text.Json.JsonSerializer.Deserialize<PetState>(json,
+            new System.Text.Json.JsonSerializerOptions { PropertyNamingPolicy = System.Text.Json.JsonNamingPolicy.CamelCase });
+        Check("custom look save/load", back.CustomLook?.Name == "네모" && back.CustomLook.Base.SequenceEqual(look.Base) && json.Contains("\"customLook\""));
         File.WriteAllLines(Path.Combine(AppContext.BaseDirectory, "selftest.txt"), lines);
         Console.WriteLine(string.Join(Environment.NewLine, lines));
         return fails == 0 ? 0 : 1;

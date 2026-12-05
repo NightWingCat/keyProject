@@ -437,7 +437,7 @@ public sealed class PetForm : Form
                 else if (m < 2.9)
                 {
                     double k = (m - 1.25) / 1.65;
-                    o.Add(new Layer((int)(m * 3) % 4 == 0 ? Sprites.DinoBlink : Sprites.Dino, SpriteX, SpriteY + 3));
+                    o.Add(new Layer((int)(m * 3) % 4 == 0 ? Look.Blink : Look.Base, SpriteX, SpriteY + 3));
                     o.Add(new Layer(Sprites.EggBottom, SpriteX, SpriteY));
                     o.Add(new Layer(Sprites.EggTop, SpriteX - k * 9, SpriteY - k * 14, false, Math.Max(0, 1 - k * 1.1)));
                     if (m < 1.6) o.AddRange(Sparkles(m - 1.0));
@@ -445,7 +445,7 @@ public sealed class PetForm : Form
                 else
                 {
                     double k = Math.Min(1, (m - 2.9) / 0.6);
-                    o.Add(new Layer(Sprites.DinoHappy, SpriteX, SpriteY + 3 * (1 - k)));
+                    o.Add(new Layer(Look.Happy, SpriteX, SpriteY + 3 * (1 - k)));
                     o.Add(new Layer(Sprites.EggBottomLeft, SpriteX - k * 6, SpriteY + k * 2, false, 1 - k));
                     o.Add(new Layer(Sprites.EggBottomRight, SpriteX + k * 6, SpriteY + k * 2, false, 1 - k));
                 }
@@ -458,14 +458,14 @@ public sealed class PetForm : Form
                 if (m < 0.7)
                 {
                     double k = m / 0.7;
-                    o.Add(new Layer(Sprites.Dressed(Sprites.DinoTalk, StageLevel), SpriteX, SpriteY));
+                    o.Add(new Layer(Look.Dressed(Look.Talk, StageLevel), SpriteX, SpriteY));
                     o.Add(new Layer(Sprites.Apple, mouthX, -9 + (mouthY + 9) * k));
                 }
                 else
                 {
                     bool chew = (int)(m * 6) % 2 == 0;
-                    var b = chew ? Sprites.DinoTalk : Sprites.DinoHappy;
-                    o.Add(new Layer(Sprites.Dressed(b, StageLevel), SpriteX, SpriteY + (chew ? 0 : 1)));
+                    var b = chew ? Look.Talk : Look.Happy;
+                    o.Add(new Layer(Look.Dressed(b, StageLevel), SpriteX, SpriteY + (chew ? 0 : 1)));
                     double eaten = Math.Min(1, (m - 0.7) / 1.6);
                     int rows = (int)(Sprites.Apple.H * eaten);
                     var left = Sprites.Apple.Filtered((x, _) => x >= rows);
@@ -475,7 +475,7 @@ public sealed class PetForm : Form
                 return o;
             }
             default:
-                o.Add(new Layer(Sprites.Dressed(DinoFrame(), StageLevel), SpriteX, SpriteY + Bob(), !facingRight));
+                o.Add(new Layer(Look.Dressed(DinoFrame(), StageLevel), SpriteX, SpriteY + Bob(), !facingRight));
                 break;
         }
         o.AddRange(EmoteLayers());
@@ -488,13 +488,13 @@ public sealed class PetForm : Form
         double t = clock;
         switch (Mode)
         {
-            case Mode.Sleep: return Sprites.DinoSleep;
-            case Mode.Walk: return (int)(t * 6) % 2 == 0 ? Sprites.DinoWalk : Sprites.Dino;
-            case Mode.Air: case Mode.Drag: return Sprites.DinoHappy;
+            case Mode.Sleep: return Look.Sleep;
+            case Mode.Walk: return (int)(t * 6) % 2 == 0 ? Look.Walk : Look.Base;
+            case Mode.Air: case Mode.Drag: return Look.Happy;
             default:
-                if (DateTime.Now < TalkingUntil) return (int)(t * 6) % 2 == 0 ? Sprites.DinoTalk : Sprites.Dino;
-                if (Emote == Emote.Heart) return Sprites.DinoHappy;
-                return t % 3.7 < 0.15 ? Sprites.DinoBlink : Sprites.Dino;
+                if (DateTime.Now < TalkingUntil) return (int)(t * 6) % 2 == 0 ? Look.Talk : Look.Base;
+                if (Emote == Emote.Heart) return Look.Happy;
+                return t % 3.7 < 0.15 ? Look.Blink : Look.Base;
         }
     }
 

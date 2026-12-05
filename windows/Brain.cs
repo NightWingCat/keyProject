@@ -107,7 +107,7 @@ public sealed class Brain
 
     /// Returns (exe, prefix args). For npm installs we run node + cli.js directly so that
     /// multi-line arguments are not mangled by cmd.exe.
-    static (string exe, List<string> prefix)? FindClaude()
+    internal static (string exe, List<string> prefix)? FindClaude()
     {
         string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);

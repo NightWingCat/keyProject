@@ -47,8 +47,12 @@ public sealed class App : ApplicationContext
         chat.OnChatClosed = () => pet.StayStill = false;
         chat.OnApproval = AnswerPermission;
         chat.OnChip = Chip;
+        chat.OnChoice = DesignChoice;
+        chat.OnImage = png => StartDesign(null, png);
+        Look.Refresh();
         brain.OnEvent = Handle;
 
+        Look.Refresh();
         tray.Icon = Sprite.DinoIcon(32);
         tray.Text = "DinoPet";
         tray.Visible = true;
@@ -208,6 +212,7 @@ public sealed class App : ApplicationContext
             chat.RefreshHeader();
             return;
         }
+        if (Designer.IsRequest(text)) { StartDesign(text, null); return; }
         Grew(Companion.AddBond(Companion.Reason.Chat));
         pet.Emote = Emote.Think;
         chat.SetBusy(true);
@@ -287,6 +292,110 @@ public sealed class App : ApplicationContext
         chat.Append(ChatForm.Role.System, allow ? "→ 허용했어" + (always ? $" (이 대화 동안 {tool} 항상 허용)" : "") : "→ 거부했어");
     }
 
+    // MARK: Custom look (drawn by the AI)
+
+    bool designing;
+    (string text, byte[] image)? lastDesign;
+
+    void StartDesign(string description, byte[] image)
+    {
+        if (!store.State.Hatched) { pet.Say("먼저 알에서 나와야 해요!"); return; }
+        if (designing) { chat.Append(ChatForm.Role.System, "지금 그리는 중이야. 조금만 기다려 줘!"); return; }
+        designing = true;
+        lastDesign = (description, image);
+        if (!chat.IsOpen) OpenChat();
+        chat.HideApproval();
+        chat.Append(ChatForm.Role.System, "🎨 새 모습을 그리는 중… (30초쯤 걸려요)");
+        pet.Emote = Emote.Think;
+        Designer.Generate(description, image, SynchronizationContext.Current, (look, error) =>
+        {
+            designing = false;
+            pet.Emote = Emote.None;
+            if (look == null)
+            {
+                Look.Preview = null;
+                DinoSays("지금은 그림을 못 그렸어, 다시 해 볼까?");
+                if (!string.IsNullOrEmpty(error)) chat.Append(ChatForm.Role.Error, error);
+                chat.ShowChoice("다시 그려 볼까?");
+                return;
+            }
+            Look.Preview = look;                       // the pet shows it right away as a preview
+            DinoSays($"짜잔! '{look.Name}' 모습이야. 어때?");
+            chat.ShowChoice("이 모습으로 바꿀까?");
+        });
+    }
+
+    void DesignChoice(int i)
+    {
+        switch (i)
+        {
+            case 0:   // apply
+                if (Look.Preview is not CustomLook look) { if (lastDesign is { } d) StartDesign(d.text, d.image); return; }
+                store.Update(s => s.CustomLook = look);
+                Look.Preview = null;
+                tray.Icon = Sprite.DinoIcon(32);
+                pet.Celebrate();
+                DinoSays("이제 이 모습으로 지낼게! 🎨");
+                break;
+            case 2:   // again
+                Look.Preview = null;
+                if (lastDesign is { } d2) StartDesign(d2.text, d2.image);
+                break;
+            default:  // cancel
+                Look.Preview = null;
+                chat.Append(ChatForm.Role.System, "원래 모습 그대로 있을게.");
+                break;
+        }
+    }
+
+    void DesignFromMenu()
+    {
+        using var f = new Form
+        {
+            Text = "🎨 외형 바꾸기", FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterScreen,
+            MinimizeBox = false, MaximizeBox = false, TopMost = true, AutoScaleMode = AutoScaleMode.Dpi,
+            AutoScaleDimensions = new SizeF(96, 96), ClientSize = new Size(420, 190), Font = new Font("Malgun Gothic", 10f),
+        };
+        var label = new Label
+        {
+            Text = "어떤 모습이 좋아? 글로 쓰거나 그림을 골라 줘.\n(예: 파란 고양이, 노란 병아리, 꼬마 로봇)\n대화창에 그림을 끌어다 놓거나 Ctrl+V로 붙여 넣어도 돼요.",
+            Left = 14, Top = 10, Width = 392, Height = 66,
+        };
+        var box = new TextBox { Left = 14, Top = 82, Width = 392, PlaceholderText = "원하는 모습" };
+        var make = new Button { Text = "만들기", Left = 14, Top = 140, Width = 80, DialogResult = DialogResult.OK };
+        var file = new Button { Text = "그림 파일 고르기…", Left = 100, Top = 140, Width = 130, DialogResult = DialogResult.Yes };
+        var clip = new Button { Text = "클립보드 그림", Left = 236, Top = 140, Width = 100, DialogResult = DialogResult.Retry };
+        var cancel = new Button { Text = "취소", Left = 342, Top = 140, Width = 64, DialogResult = DialogResult.Cancel };
+        f.Controls.AddRange(new Control[] { label, box, make, file, clip, cancel });
+        f.AcceptButton = make; f.CancelButton = cancel;
+        var r = f.ShowDialog();
+        string text = box.Text.Trim();
+        switch (r)
+        {
+            case DialogResult.OK:
+                if (text.Length > 0) StartDesign(text, null);
+                break;
+            case DialogResult.Yes:
+                using (var open = new OpenFileDialog { Filter = "그림|*.png;*.jpg;*.jpeg;*.gif;*.bmp;*.webp" })
+                    if (open.ShowDialog() == DialogResult.OK && Designer.PngDataFromFile(open.FileName) is byte[] png)
+                        StartDesign(text.Length > 0 ? text : null, png);
+                break;
+            case DialogResult.Retry:
+                if (!Clipboard.ContainsImage()) { pet.Say("클립보드에 그림이 없어요!", 3, speak: false); break; }
+                using (var img = Clipboard.GetImage()) StartDesign(text.Length > 0 ? text : null, Designer.PngData(img));
+                break;
+        }
+    }
+
+    void BackToDino()
+    {
+        store.Update(s => s.CustomLook = null);
+        Look.Preview = null;
+        Look.Refresh();
+        tray.Icon = Sprite.DinoIcon(32);
+        pet.Say("다시 공룡이 됐어! 크앙! 🦖", 3);
+    }
+
     // MARK: Menu
 
     ContextMenuStrip BuildMenu()
@@ -337,6 +446,10 @@ public sealed class App : ApplicationContext
         move.DropDownItems.Add(Item("바닥 (작업 표시줄 위를 걸어요)", () => SetMoveRule("floor"), !desktop));
         move.DropDownItems.Add(Item("전체 (바탕화면 어디든 걸어요)", () => SetMoveRule("desktop"), desktop));
         m.Items.Add(move);
+        m.Items.Add(new ToolStripSeparator());
+        m.Items.Add(Item("🎨 외형 바꾸기…", DesignFromMenu));
+        if (s.CustomLook != null) m.Items.Add(Item("🦖 공룡으로 되돌리기", BackToDino));
+        m.Items.Add(Item("성장 장식 보이기 (목도리·날개·왕관)", () => store.Update(x => x.ShowDecor = !x.ShowDecor), s.ShowDecor));
         m.Items.Add(new ToolStripSeparator());
         m.Items.Add(Item(s.KidMode ? "🖥️ 컴퓨터 조작 켜기 (보호자 확인)…" : "✅ 컴퓨터 조작 켜짐 — 끄기", ToggleMode));
         m.Items.Add(Item("이름 바꾸기…", Rename));

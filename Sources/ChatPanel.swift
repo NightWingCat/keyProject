@@ -48,6 +48,12 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
 
     private let W: CGFloat = 360, H: CGFloat = 470
     private var alwaysButton: FlatButton!
+    private var allowButton: FlatButton!
+    private var denyButton: FlatButton!
+    /// When set, the approval card is a 3-way choice (0 = apply, 1 = cancel, 2 = again) instead of a tool approval.
+    private var choiceMode = false
+    var onChoice: ((Int) -> Void)?
+    var onDropImage: ((Data) -> Void)?
 
     var isOpen: Bool { panel.isVisible }
     var isEmpty: Bool { textView.string.isEmpty }
@@ -67,7 +73,8 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
     }
 
     private func build() {
-        let bg = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: W, height: H))
+        let bg = DropEffectView(frame: NSRect(x: 0, y: 0, width: W, height: H))
+        bg.onImage = { [weak self] data in self?.onDropImage?(data) }
         bg.material = .hudWindow
         bg.state = .active
         bg.blendingMode = .behindWindow
@@ -148,8 +155,10 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
         approvalLabel.lineBreakMode = .byTruncatingTail
         approval.addSubview(approvalLabel)
         let allow = FlatButton("허용", target: self, action: #selector(allowTapped), accent: hexColor(0x3F8F35))
+        allowButton = allow
         allow.frame = NSRect(x: 10, y: 8, width: 70, height: 28)
         let deny = FlatButton("거부", target: self, action: #selector(denyTapped), accent: hexColor(0x9B2F3A))
+        denyButton = deny
         deny.frame = NSRect(x: 86, y: 8, width: 70, height: 28)
         alwaysButton = FlatButton("이 대화에서 항상 허용", target: self, action: #selector(alwaysTapped), accent: hexColor(0x5A4A20))
         alwaysButton.frame = NSRect(x: 162, y: 8, width: W - 196, height: 28)
@@ -220,12 +229,22 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
     private var busyState: Bool { sendButton.title == "중지" }
 
     func showApproval(tool: String, summary: String) {
+        choiceMode = false
+        allowButton.setTitleText("허용"); denyButton.setTitleText("거부")
         approvalLabel.stringValue = "\(tool) 실행해도 될까?\n\(summary)"
         alwaysButton.setTitleText("이 대화에서 \(tool) 항상 허용")
         approval.isHidden = false
     }
 
-    func hideApproval() { approval.isHidden = true }
+    func hideApproval() { approval.isHidden = true; choiceMode = false }
+
+    /// "이 모습으로 바꿀까?" [적용] [취소] [다시]
+    func showChoice(_ text: String) {
+        choiceMode = true
+        approvalLabel.stringValue = text
+        allowButton.setTitleText("적용"); denyButton.setTitleText("취소"); alwaysButton.setTitleText("다시 그려 줘")
+        approval.isHidden = false
+    }
 
     // MARK: Actions
 
@@ -256,12 +275,41 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
 
     @objc private func newChatTapped() { clearTranscript(); hideApproval(); onNewChat?() }
     @objc private func closeTapped() { close(); onClose?() }
-    @objc private func allowTapped() { hideApproval(); onApproval?(true, false) }
-    @objc private func denyTapped() { hideApproval(); onApproval?(false, false) }
-    @objc private func alwaysTapped() { hideApproval(); onApproval?(true, true) }
+    @objc private func allowTapped() { choose(0) { self.onApproval?(true, false) } }
+    @objc private func denyTapped() { choose(1) { self.onApproval?(false, false) } }
+    @objc private func alwaysTapped() { choose(2) { self.onApproval?(true, true) } }
+    private func choose(_ i: Int, approval: () -> Void) {
+        let wasChoice = choiceMode
+        hideApproval()
+        if wasChoice { onChoice?(i) } else { approval() }
+    }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy sel: Selector) -> Bool {
         if sel == #selector(NSResponder.cancelOperation(_:)) { closeTapped(); return true }
         return false
+    }
+}
+
+
+/// Chat background that accepts a dropped image file (or image data) for "외형 바꾸기".
+final class DropEffectView: NSVisualEffectView {
+    var onImage: ((Data) -> Void)?
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        registerForDraggedTypes([.fileURL, .png, .tiff])
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func image(from info: NSDraggingInfo) -> NSImage? {
+        let pb = info.draggingPasteboard
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingContentsConformToTypes: ["public.image"]]) as? [URL],
+           let u = urls.first { return NSImage(contentsOf: u) }
+        return NSImage(pasteboard: pb)
+    }
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation { image(from: sender) != nil ? .copy : [] }
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard let img = image(from: sender), let data = Designer.pngData(img) else { return false }
+        onImage?(data)
+        return true
     }
 }

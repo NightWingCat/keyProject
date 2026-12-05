@@ -14,6 +14,10 @@ public static class Palette
         ['c'] = H(0x7BC96F), ['x'] = H(0x3A2A1A), ['y'] = H(0xFFF27A), ['h'] = H(0xFF5A7A),
         ['z'] = H(0xBFD7FF), ['r'] = H(0xE8453C), ['R'] = H(0xA82A24), ['a'] = H(0x8FE3E0),
         ['A'] = H(0x4FB3B0), ['Y'] = H(0xC98A12), ['n'] = H(0x6B4A2B),
+        // extra colours for custom looks drawn by the AI (Designer)
+        ['B'] = H(0x3B82F6), ['U'] = H(0x93C5FD), ['N'] = H(0x1E3A8A), ['C'] = H(0x22D3EE), ['E'] = H(0x10B981),
+        ['P'] = H(0x8B5CF6), ['V'] = H(0xD8B4FE), ['M'] = H(0xEC4899), ['I'] = H(0xFBCFE8), ['O'] = H(0xF97316),
+        ['S'] = H(0xFDE68A), ['T'] = H(0xD2A679), ['W'] = H(0x8B5A2B), ['G'] = H(0x9CA3AF), ['D'] = H(0x4B5563),
     };
 }
 
@@ -253,7 +257,7 @@ public static class Sprite
     public static Icon DinoIcon(int px = 32)
     {
         int scale = Math.Max(1, px / 24);
-        using var bmp = RenderLayers(new[] { new Layer(Sprites.Dino, 0, 0) }, 24, 24, scale);
+        using var bmp = RenderLayers(new[] { new Layer(Look.Base, 0, 0) }, 24, 24, scale);
         return Icon.FromHandle(bmp.GetHicon());
     }
 }
