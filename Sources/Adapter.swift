@@ -159,8 +159,10 @@ enum Adapter {
 
     // MARK: The prompt the user pastes into their other AI
 
-    static func prompt(exe: String, stateDir: String, adapterDir: String, windows: Bool = false) -> String {
-        let check = windows ? "\"\(exe)\" --check-adapter" : "'\(exe)' --check-adapter"
+    /// `customState`: DinoPet runs on a non-default state folder (tests, portable copies) → the check command names it.
+    static func prompt(exe: String, stateDir: String, adapterDir: String, windows: Bool = false, customState: Bool = false) -> String {
+        let check = windows ? "\"\(exe)\" --check-adapter" + (customState ? " \"\(stateDir)\"" : "")
+                            : "'\(exe)' --check-adapter" + (customState ? " '\(stateDir)'" : "")
         return """
         너는 이 컴퓨터에서 쓰이는 AI야. 데스크톱 펫 앱 DinoPet이 너를 대화 상대로 쓰려고 해.
         아래 규격에 맞춰 너 자신의 CLI(비대화형 모드)를 감싸는 어댑터를 만들고, 확인 명령을 실행해서 결과(OK/오류)를 사용자에게 알려 줘.

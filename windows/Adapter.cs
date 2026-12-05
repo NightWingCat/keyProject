@@ -217,9 +217,11 @@ public static class Adapter
 
     // The prompt the user pastes into their other AI (same text as the macOS app)
 
-    public static string Prompt(string exe, string stateDir, string adapterDir, bool windows = true)
+    /// `customState`: DinoPet runs on a non-default state folder (tests, portable copies) → the check command names it.
+    public static string Prompt(string exe, string stateDir, string adapterDir, bool windows = true, bool customState = false)
     {
-        string check = windows ? $"\"{exe}\" --check-adapter" : $"'{exe}' --check-adapter";
+        string check = windows ? $"\"{exe}\" --check-adapter" + (customState ? $" \"{stateDir}\"" : "")
+                               : $"'{exe}' --check-adapter" + (customState ? $" '{stateDir}'" : "");
         string scriptExt = windows ? ", adapter.ps1" : ", adapter.sh";
         string windowsNote = windows ? "\n   - Windows에서 .ps1/.cmd는 command를 \"powershell.exe\"(args: [\"-NoProfile\",\"-ExecutionPolicy\",\"Bypass\",\"-File\",\"스크립트 경로\"])나 \"cmd.exe\"(args: [\"/c\",\"스크립트 경로\"])로 지정해." : "\n   - 스크립트는 실행 권한(chmod +x)을 주거나 command를 /usr/bin/python3 같은 인터프리터로 지정해.";
         return $$"""

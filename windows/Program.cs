@@ -9,7 +9,14 @@ static class Program
         if (args.Contains("--selftest")) return SelfTest.Run();
         int mi = Array.IndexOf(args, "--mock-adapter");
         if (mi >= 0) return Adapter.MockMain(mi + 1 < args.Length ? args[mi + 1] : "jsonl");
-        if (args.Contains("--check-adapter")) { Native.AttachConsole(-1); return Adapter.CheckMain(); }
+        int ci = Array.IndexOf(args, "--check-adapter");
+        if (ci >= 0)
+        {
+            // optional state folder: `--check-adapter "<state folder>"` (when DinoPet runs on a non-default one)
+            if (ci + 1 < args.Length && !args[ci + 1].StartsWith("--")) Environment.SetEnvironmentVariable("DINOPET_STATE_DIR", args[ci + 1]);
+            Native.AttachConsole(-1);
+            return Adapter.CheckMain();
+        }
 
         // After a self-update the old exe may still be closing: wait for it instead of quitting.
         bool afterUpdate = args.Contains("--after-update");
@@ -216,7 +223,8 @@ static class SelfTest
                   && Adapter.DecodeStderr(new byte[] { 0xBF, 0xC0, 0xB7, 0xF9 }) is string cp && !cp.Contains('\uFFFD'));
             Check("adapter: missing command explained", Adapter.RunSync(new AdapterConfig("x", @"C:\nonexistent\ai.exe", new List<string>(), false), pingReq).Error != null);
             var ap = Adapter.Prompt(@"C:\A\DinoPet.exe", @"C:\S", @"C:\S\adapter");
-            Check("adapter: prompt has real paths, spec and check command", ap.Contains(@"C:\S\adapter") && ap.Contains("\"C:\\A\\DinoPet.exe\" --check-adapter") && ap.Contains("\"wantJson\"") && ap.Contains("API 키") && ap.Contains("powershell.exe"));
+            Check("adapter: prompt has real paths, spec and check command", ap.Contains(@"C:\S\adapter") && ap.Contains("\"C:\\A\\DinoPet.exe\" --check-adapter") && !ap.Contains("--check-adapter \"") && ap.Contains("\"wantJson\"") && ap.Contains("API 키") && ap.Contains("powershell.exe"));
+            Check("adapter: custom state folder goes into the check command", Adapter.Prompt(@"C:\A\DinoPet.exe", @"C:\S", @"C:\S\adapter", customState: true).Contains("\"C:\\A\\DinoPet.exe\" --check-adapter \"C:\\S\""));
         }
 
         // updates

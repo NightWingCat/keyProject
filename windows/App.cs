@@ -1032,7 +1032,8 @@ public sealed class App : ApplicationContext
     void ShowAdapterPrompt()
     {
         try { Directory.CreateDirectory(Adapter.Dir); } catch { }
-        string text = Adapter.Prompt(Environment.ProcessPath ?? "DinoPet.exe", store.Dir, Adapter.Dir);
+        string text = Adapter.Prompt(Environment.ProcessPath ?? "DinoPet.exe", store.Dir, Adapter.Dir,
+            customState: !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("DINOPET_STATE_DIR")));
         if (!chat.IsOpen) OpenChat();
         DinoSays("다른 AI를 쓰고 있다면, 아래 프롬프트를 그 AI한테 붙여 넣어 줘! 그러면 그 AI가 나랑 알아서 연결해 줄 거야.");
         chat.Append(ChatForm.Role.System, "📋 다른 AI에게 붙여 넣을 프롬프트\n─────────\n" + text + "\n─────────");

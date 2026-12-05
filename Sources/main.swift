@@ -211,7 +211,8 @@ if cli.contains("--selftest") {
     check("adapter: timeout", slow.reply == nil && slow.error?.contains("초 안에") == true)
     check("adapter: missing command explained", Adapter.runSync(AdapterConfig(name: "x", command: "/nonexistent/ai", args: [], supportsImages: false), request: pingReq).error != nil)
     let ap = Adapter.prompt(exe: "/A/DinoPet", stateDir: "/S", adapterDir: "/S/adapter")
-    check("adapter: prompt has real paths, spec and check command", ap.contains("/S/adapter") && ap.contains("'/A/DinoPet' --check-adapter") && ap.contains("\"wantJson\"") && ap.contains("API 키"))
+    check("adapter: prompt has real paths, spec and check command", ap.contains("/S/adapter") && ap.contains("'/A/DinoPet' --check-adapter\n") && ap.contains("\"wantJson\"") && ap.contains("API 키"))
+    check("adapter: custom state folder goes into the check command", Adapter.prompt(exe: "/A/DinoPet", stateDir: "/S", adapterDir: "/S/adapter", customState: true).contains("'/A/DinoPet' --check-adapter '/S'"))
 
     // updates
     check("update: version compare", Updater.compare("v1.2.10", "1.2.9") > 0 && Updater.compare("1.1", "1.1.0") == 0 && Updater.compare("v1.0.0", "1.1.0") < 0 && Updater.compare("2.0.0-beta", "1.9.9") > 0)
@@ -300,7 +301,11 @@ if cli.contains("--tune-test") {
 
 // Prints fixed cross-platform LAN crypto vectors (pasted into both selftests).
 if let i = cli.firstIndex(of: "--mock-adapter") { Adapter.mockMain(i + 1 < cli.count ? cli[i + 1] : "jsonl") }
-if cli.contains("--check-adapter") { Adapter.checkMain() }
+if let i = cli.firstIndex(of: "--check-adapter") {
+    // optional state folder: `--check-adapter <state folder>` (when DinoPet runs on a non-default one)
+    if i + 1 < cli.count, !cli[i + 1].hasPrefix("--") { setenv("DINOPET_STATE_DIR", (cli[i + 1] as NSString).expandingTildeInPath, 1) }
+    Adapter.checkMain()
+}
 
 if cli.contains("--lan-vectors") {
     let a = try! P256.KeyAgreement.PrivateKey(rawRepresentation: Data(SHA256.hash(data: Data("dino-a".utf8))))
@@ -900,7 +905,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// "다른 AI를 쓰고 있다면?": the dino hands over a prompt for the user's other AI, with real paths filled in.
     private func showAdapterPrompt() {
         try? FileManager.default.createDirectory(at: Adapter.dir, withIntermediateDirectories: true)
-        let text = Adapter.prompt(exe: Bundle.main.executablePath ?? "DinoPet", stateDir: store.dir.path, adapterDir: Adapter.dir.path)
+        let text = Adapter.prompt(exe: Bundle.main.executablePath ?? "DinoPet", stateDir: store.dir.path, adapterDir: Adapter.dir.path,
+                                  customState: ProcessInfo.processInfo.environment["DINOPET_STATE_DIR"] != nil)
         if !chat.isOpen { openChat() }
         dinoSays("다른 AI를 쓰고 있다면, 아래 프롬프트를 그 AI한테 붙여 넣어 줘! 그러면 그 AI가 나랑 알아서 연결해 줄 거야.")
         chat.append(role: .system, "📋 다른 AI에게 붙여 넣을 프롬프트\n─────────\n" + text + "\n─────────")
