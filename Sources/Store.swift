@@ -24,6 +24,7 @@ struct PetState: Codable {
     var customLook: CustomLook?   // a look drawn by the AI instead of the dinosaur
     var showDecor = true      // growth decorations (scarf, wings, crown)
     var activity = "normal"   // "calm" | "normal" | "lively"
+    var personality = PersonalityState()
 
     init() {}
 
@@ -52,6 +53,7 @@ struct PetState: Codable {
         customLook = try? c.decodeIfPresent(CustomLook.self, forKey: .customLook)
         showDecor = try c.decodeIfPresent(Bool.self, forKey: .showDecor) ?? d.showDecor
         activity = try c.decodeIfPresent(String.self, forKey: .activity) ?? d.activity
+        personality = (try? c.decodeIfPresent(PersonalityState.self, forKey: .personality)) ?? d.personality
     }
 }
 

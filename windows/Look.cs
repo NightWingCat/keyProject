@@ -1,7 +1,5 @@
-using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
-using System.Text;
 using System.Text.Json.Nodes;
 
 namespace DinoPet;
@@ -142,13 +140,9 @@ public static class Designer
 
     public static readonly string[] ImageExtensions = { ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp" };
 
-    /// One-shot call to `claude -p` without tools (works in kid mode). `done` runs on the UI thread.
+    /// One-shot call to the AI without tools (works in kid mode). `done` runs on the UI thread.
     public static void Generate(string description, byte[] image, SynchronizationContext ui, Action<CustomLook, string> done)
     {
-        void Finish(CustomLook look, string err) => ui.Post(_ => done(look, err), null);
-        var found = Brain.FindClaude();
-        if (found == null) { Finish(null, "Claude Code(claude)를 찾을 수 없어요."); return; }
-
         var content = new JsonArray();
         if (image != null)
             content.Add(new JsonObject
@@ -158,59 +152,12 @@ public static class Designer
             });
         string ask = string.IsNullOrWhiteSpace(description) ? "이 그림과 비슷한 모습으로 만들어 줘." : description;
         content.Add(new JsonObject { ["type"] = "text", ["text"] = $"이런 모습의 캐릭터를 그려 줘: {ask}\nJSON만 출력해." });
-        var msg = new JsonObject { ["type"] = "user", ["message"] = new JsonObject { ["role"] = "user", ["content"] = content } };
-
-        new Thread(() =>
+        OneShot.Run(Prompt, content, ui, (reply, error) =>
         {
-            try
-            {
-                var (exe, prefix) = found.Value;
-                bool viaCmd = exe.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase);
-                var psi = new ProcessStartInfo
-                {
-                    UseShellExecute = false, CreateNoWindow = true,
-                    RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
-                    StandardOutputEncoding = new UTF8Encoding(false), StandardErrorEncoding = new UTF8Encoding(false),
-                    StandardInputEncoding = new UTF8Encoding(false),
-                    WorkingDirectory = Path.GetTempPath(),
-                };
-                if (viaCmd) { psi.FileName = Environment.GetEnvironmentVariable("ComSpec") ?? "cmd.exe"; psi.ArgumentList.Add("/c"); psi.ArgumentList.Add(exe); }
-                else psi.FileName = exe;
-                foreach (var a in prefix) psi.ArgumentList.Add(a);
-                foreach (var a in new[] { "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--tools", "", "--append-system-prompt" })
-                    psi.ArgumentList.Add(a);
-                psi.ArgumentList.Add(viaCmd ? Prompt.Replace("\r", "").Replace("\n", " ") : Prompt);
-
-                using var p = Process.Start(psi);
-                var errTask = p.StandardError.ReadToEndAsync();
-                p.StandardInput.NewLine = "\n";
-                p.StandardInput.WriteLine(msg.ToJsonString());
-                p.StandardInput.Close();
-                var outTask = p.StandardOutput.ReadToEndAsync();
-                if (!p.WaitForExit(180_000)) { try { p.Kill(true); } catch { } }
-                string output = outTask.Wait(5000) ? outTask.Result : "";
-                string err = errTask.Wait(2000) ? errTask.Result : "";
-
-                string reply = "";
-                foreach (var line in output.Split('\n'))
-                {
-                    if (string.IsNullOrWhiteSpace(line)) continue;
-                    JsonNode o; try { o = JsonNode.Parse(line); } catch { continue; }
-                    string type = (string)o?["type"];
-                    if (type == "result" && o["result"] is JsonValue r) reply = r.ToString();
-                    else if (type == "assistant" && reply.Length == 0 && o["message"]?["content"] is JsonArray c)
-                        reply += string.Concat(c.Select(x => (string)x?["text"] ?? ""));
-                }
-                var look = Parse(reply);
-                if (look != null) Finish(look, null);
-                else
-                {
-                    string why = reply.Length == 0 ? (err.Length > 300 ? err[^300..] : err) : "그림 형식이 맞지 않았어요.";
-                    Finish(null, string.IsNullOrWhiteSpace(why) ? "응답이 없었어요." : why.Trim());
-                }
-            }
-            catch (Exception ex) { Finish(null, ex.Message); }
-        }) { IsBackground = true }.Start();
+            if (reply == null) { done(null, error); return; }
+            var look = Parse(reply);
+            done(look, look == null ? "그림 형식이 맞지 않았어요." : null);
+        });
     }
 
     /// "고양이 모습으로 바꿔 줘", "로봇으로 변신해" …

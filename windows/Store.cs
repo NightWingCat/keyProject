@@ -28,6 +28,7 @@ public sealed class PetState
     public CustomLook CustomLook { get; set; }          // a look drawn by the AI instead of the dinosaur
     public bool ShowDecor { get; set; } = true;          // growth decorations (scarf, wings, crown)
     public string Activity { get; set; } = "normal";     // "calm" | "normal" | "lively"
+    public PersonalityState Personality { get; set; } = new();
 }
 
 /// A look drawn by the AI: 24 rows of 24 palette characters per frame (same keys as macOS).

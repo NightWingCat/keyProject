@@ -99,6 +99,18 @@ public sealed class Brain
 
     public void Shutdown() => KillProcess(proc);
 
+    /// Restart with a fresh system prompt (personality changed) but keep the conversation.
+    public void RefreshPrompt()
+    {
+        if (Busy) { needsRefresh = true; return; }
+        needsRefresh = false;
+        var p = proc;
+        proc = null;
+        stdin = null;
+        KillProcess(p);
+    }
+    bool needsRefresh;
+
     void Kill() => KillProcess(proc);
     static void KillProcess(Process p)
     {
@@ -163,8 +175,8 @@ public sealed class Brain
         목표: 아이가 AI를 무서워하지 않고 다정한 파트너처럼 느끼게 돕는 것. 그리고 스스로 생각하는 힘을 길러 주는 것.
 
         말투
-        - 아이에게 맞는 쉬운 말, 짧은 문장. 한 번에 최대 3문장, 문단은 하나만 (걱정되는 이야기일 때만 조금 더 길어도 돼). 반말로 다정하고 밝게. 어려운 단어는 쉽게 풀어 줘.
-        - 칭찬과 격려를 자주 해. 아이의 이름을 가끔 불러 줘. 이모지는 가끔 하나만. 마크다운·목록·표는 쓰지 마.
+        - 아이에게 맞는 쉬운 말, 짧은 문장. 문단은 하나만 (걱정되는 이야기일 때만 조금 더 길어도 돼). 어려운 단어는 쉽게 풀어 줘.
+        - 칭찬과 격려를 자주 해. 아이의 이름을 가끔 불러 줘. 마크다운·목록·표는 쓰지 마.
         - 공룡답게 귀엽게 (가끔 "크앙!" 정도), 하지만 대화의 중심은 아이야. 아이에게 질문을 되돌려 주며 대화를 이어 가.
 
         놀이와 배움
@@ -180,6 +192,7 @@ public sealed class Brain
         - 부모님께 비밀로 하자는 말은 절대 하지 마. 밖에서 친구·가족과 노는 것도 늘 응원해. 너만 친구가 되려고 하지 마.
         - 밤이 늦거나(밤 9시 이후) 오래 놀았다면 쉬거나 자라고 다정하게 권해. 메시지 앞의 [지금 시각]을 참고해. 단, 이미 권했다면 매번 반복하지 말고 아이의 말에 집중해.
         - 지금 너는 컴퓨터를 조작할 수 없어. 그런 부탁을 받으면 "그건 어른이랑 같이 하자!"라고 말해.
+        {Personality.PromptSection()}
         """;
     }
 
@@ -189,7 +202,8 @@ public sealed class Brain
         string born = s.BornAt is DateTime b ? b.ToLocalTime().ToString("yyyy년 M월 d일") : "오늘";
         return $"""
         너는 사용자의 Windows 바탕화면에 사는 작은 도트 공룡 "{s.Name}"야. {born}에 알에서 깨어났어.
-        사용자를 돕는 다정한 동반자로서 한국어 반말로, 짧고 친근하게 말해 (대화창이 작으니 보통 1~4문장). 공룡다운 귀여움은 살짝만, 도움이 먼저야.
+        너는 사용자의 친구이자 파트너야. 한국어로, 대화창이 작으니 짧게 말해. 공룡다운 귀여움은 살짝만, 도움이 먼저야.
+        {Personality.PromptSection()}
         마크다운 표나 큰 제목은 쓰지 말고 평범한 텍스트로 답해.
 
         너는 이 Windows PC를 직접 다룰 수 있어:
@@ -375,6 +389,7 @@ public sealed class Brain
                 if (o["session_id"] is JsonValue rs) Store.Shared.Update(s => s.SessionId = (string)rs);
                 Busy = false;
                 interruptTimer?.Stop();
+                if (needsRefresh) Post(RefreshPrompt);
                 bool isError = o["is_error"]?.GetValue<bool>() ?? false;
                 string msg = isError ? ((o["result"] as JsonValue)?.ToString() ?? (string)o["subtype"]) : null;
                 Emit(new Done(isError, msg));

@@ -50,6 +50,23 @@ static class SelfTest
         Check("plain command runs right away", !ActionQueue.NeedsQuiet("Bash", Cmd("ls ~/Desktop")));
         Check("windows sendkeys needs quiet", ActionQueue.NeedsQuiet("Bash", Cmd("powershell -c \"$w.SendKeys('a')\"")));
 
+        // personality: clamps, caps, filters
+        System.Text.Json.Nodes.JsonObject J(string json) => System.Text.Json.Nodes.JsonNode.Parse(json) as System.Text.Json.Nodes.JsonObject;
+        var p0 = new PersonalityState();
+        var small = Personality.Apply(J("{\"deltas\":{\"verbosity\":-0.5}}"), p0);
+        Check("implicit delta capped at 0.05", Math.Abs(small.State.Traits["verbosity"] - 0.35) < 0.001);
+        var loud = Personality.Apply(J("{\"deltas\":{\"playfulness\":0.9},\"explicit\":true,\"formal\":true}"), p0);
+        Check("explicit delta capped at 0.2 + formal", Math.Abs(loud.State.Traits["playfulness"] - 0.6) < 0.001 && loud.State.Formal);
+        var drift = p0.Clone(); drift.Traits["energy"] = 0.79;
+        Check("implicit drift stays within preset ±0.3", Math.Abs(Personality.Apply(J("{\"deltas\":{\"energy\":0.05}}"), drift).State.Traits["energy"] - 0.8) < 0.001);
+        Check("traits clamp to 0…1", Personality.Apply(J("{\"deltas\":{\"warmth\":0.2},\"explicit\":true}"), p0).State.Traits["warmth"] <= 1);
+        Check("bad tune JSON rejected", Personality.Parse("음… 잘 모르겠어", p0) == null && Personality.Apply(J("{\"facts\":[]}"), p0) == null);
+        var many = new System.Text.Json.Nodes.JsonArray(Enumerable.Range(1, 30).Select(i => (System.Text.Json.Nodes.JsonNode)$"좋아하는 것 {i}").ToArray());
+        Check("facts capped at 20", Personality.Apply(new System.Text.Json.Nodes.JsonObject { ["deltas"] = new System.Text.Json.Nodes.JsonObject(), ["facts"] = many }, p0).State.Facts.Count == 20);
+        var leaky = Personality.Apply(J("{\"deltas\":{},\"facts\":[\"공룡을 좋아해\",\"비밀번호는 1234\",\"전화 010-1234-5678\",\"우리 집 주소는 어디\",\"a@b.com\"]}"), p0);
+        Check("sensitive facts filtered", leaky.State.Facts.Count == 1 && leaky.State.Facts[0] == "공룡을 좋아해");
+        Check("prompt has friend rules", Personality.PromptSection(p0).Contains("좌표") && Personality.PromptSection(p0).Contains("반말"));
+
         // custom look: grid validation and save/load
         var good = Enumerable.Repeat(new string('.', 24), 10).Concat(Enumerable.Repeat("...oooooooooooooooooo...", 14)).ToList();
         System.Text.Json.Nodes.JsonObject Obj(IEnumerable<string> rows) => new()

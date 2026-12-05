@@ -64,6 +64,22 @@ if cli.contains("--selftest") {
     check("plain command runs right away", !ActionQueue.needsQuiet(tool: "Bash", input: ["command": "ls ~/Desktop"]))
     check("windows sendkeys needs quiet", ActionQueue.needsQuiet(tool: "Bash", input: ["command": "powershell -c \"$w.SendKeys('a')\""]))
 
+    // personality: clamps, caps, filters
+    let p0 = PersonalityState()
+    let small = Personality.apply(["deltas": ["verbosity": -0.5]], to: p0)!
+    check("implicit delta capped at 0.05", abs((small.state.traits["verbosity"] ?? 0) - 0.35) < 0.001)
+    let loud = Personality.apply(["deltas": ["playfulness": 0.9], "explicit": true, "formal": true], to: p0)!
+    check("explicit delta capped at 0.2 + formal", abs((loud.state.traits["playfulness"] ?? 0) - 0.6) < 0.001 && loud.state.formal)
+    var drift = p0; drift.traits["energy"] = 0.79
+    check("implicit drift stays within preset ±0.3", abs((Personality.apply(["deltas": ["energy": 0.05]], to: drift)!.state.traits["energy"] ?? 0) - 0.8) < 0.001)
+    check("traits clamp to 0…1", (Personality.apply(["deltas": ["warmth": 0.2], "explicit": true], to: p0)!.state.traits["warmth"] ?? 0) <= 1)
+    check("bad tune JSON rejected", Personality.parse("음… 잘 모르겠어", current: p0) == nil && Personality.apply(["facts": []], to: p0) == nil)
+    let many = (1...30).map { "좋아하는 것 \($0)" }
+    check("facts capped at 20", Personality.apply(["deltas": [:], "facts": many], to: p0)!.state.facts.count == 20)
+    let leaky = Personality.apply(["deltas": [:], "facts": ["공룡을 좋아해", "비밀번호는 1234", "전화 010-1234-5678", "우리 집 주소는 어디", "a@b.com"]], to: p0)!
+    check("sensitive facts filtered", leaky.state.facts == ["공룡을 좋아해"])
+    check("prompt has friend rules", Personality.promptSection(p0).contains("좌표") && Personality.promptSection(p0).contains("반말"))
+
     // custom look: grid validation and save/load
     let good = Array(repeating: String(repeating: ".", count: 24), count: 10) + Array(repeating: "...oooooooooooooooooo...", count: 14)
     check("grid ok", Designer.validate(["name": "네모", "base": good]) != nil)
@@ -96,6 +112,20 @@ if let i = cli.firstIndex(of: "--brain-test"), i + 1 < cli.count {
     RunLoop.main.run()
 }
 
+// Headless check of personality tuning on a made-up conversation.
+if cli.contains("--tune-test") {
+    let lines = ["친구: ㅋㅋㅋ 너 웃기다", "디노: 헤헤 고마워! 오늘은 뭐 하고 놀까? 퀴즈도 있고 이야기도 있고 끝말잇기도 있어!", "친구: 너무 길어 짧게 말해 줘 ㅋㅋ",
+                 "디노: 알겠어!", "친구: 나 공룡 엄청 좋아해 🦖🦖", "디노: 나도 공룡이야!", "친구: ㅋㅋㅋ 그치"]
+    Personality.tune(recent: lines, kidMode: true) { r in
+        guard let r else { print("FAIL"); exit(1) }
+        print("CHANGED", r.changed, "REASON", r.reason)
+        print("TRAITS", Personality.traitKeys.map { "\($0)=\(r.state.traits[$0] ?? -1)" }.joined(separator: " "))
+        print("FACTS", r.state.facts)
+        exit(0)
+    }
+    RunLoop.main.run()
+}
+
 // Headless check of the AI designer: prints the drawn base frame.
 if let i = cli.firstIndex(of: "--design-test"), i + 1 < cli.count {
     let image = i + 2 < cli.count ? Designer.pngData(fromFile: cli[i + 2]) : nil
@@ -120,6 +150,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var actionTimer: Timer?
     private var announcedWait = false
     private var askingName = false
+    private var askingPersona = false
+    private var recentLines: [String] = []     // recent conversation, for personality tuning
+    private var tuning = false
     private var careTimer: Timer?
     private var lastHungryNudge = Date()
     private var bedtimeNudgedDay = ""
@@ -151,7 +184,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.pet.emote = .none
             self?.chat.append(role: .system, "새 대화를 시작했어.")
         }
-        chat.onClose = { [weak self] in self?.pet.leash = nil }
+        chat.onClose = { [weak self] in
+            self?.pet.leash = nil
+            if Personality.state.turnsSinceTune >= 2 { self?.runTune() }
+        }
         chat.onApproval = { [weak self] allow, always in self?.answerPermission(allow: allow, always: always) }
         chat.onChip = { [weak self] i in self?.chip(i) }
         chat.onChoice = { [weak self] i in self?.designChoice(i) }
@@ -344,8 +380,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             dinoSays("\(name)! 멋진 이름이다! 이제 우리는 친구야 🦖 나랑 이야기하고, 퀴즈도 하고, 밥도 같이 먹자!")
             chat.refreshHeader()
+            askingPersona = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                self?.dinoSays("그런데 \(name)는 어떤 친구가 좋아? 다정한 단짝, 장난꾸러기, 차분한 조언자, 열정 응원단, 호기심 탐험가 중에 골라 줘! (아무거나 괜찮으면 그냥 말 걸어 줘)")
+            }
             return
         }
+        if askingPersona {
+            askingPersona = false
+            let picks = [("단짝", "buddy"), ("다정", "buddy"), ("장난", "prankster"), ("조언", "advisor"), ("차분", "advisor"),
+                         ("응원", "cheer"), ("열정", "cheer"), ("탐험", "explorer"), ("호기심", "explorer")]
+            if let pick = picks.first(where: { text.contains($0.0) }) { setPreset(pick.1); return }
+        }
+        recentLines.append("친구: \(text.prefix(200))")
+        if recentLines.count > 40 { recentLines.removeFirst(recentLines.count - 40) }
+        Personality.state.turnsSinceTune += 1
+        if Personality.state.turnsSinceTune >= 6 { runTune() }
         if Designer.isRequest(text) { startDesign(description: text, image: nil); return }
         grew(Companion.addBond(.chat))
         pet.emote = .think
@@ -371,6 +421,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func handle(_ e: Brain.Event) {
         switch e {
         case .text(let t):
+            recentLines.append("디노: \(t.prefix(200))")
             chat.append(role: .dino, t)
             pet.talkingUntil = Date().addingTimeInterval(min(4, 0.8 + Double(t.count) / 40))
             Speaker.speak(t)
@@ -423,6 +474,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         brain.respond(requestId: p.id, allow: allow, input: p.input)
         pet.emote = .think
         chat.append(role: .system, allow ? "✅ 허용함: \(ChatPanel.friendly(p.tool))" + (always ? " (이 대화 동안 항상)" : "") : "❌ 거부함: \(ChatPanel.friendly(p.tool))")
+    }
+
+    // MARK: Personality
+
+    /// Lets the AI look at the recent conversation and nudge the traits (validated in Personality.apply).
+    private func runTune() {
+        guard !tuning, recentLines.count >= 2 else { return }
+        tuning = true
+        let lines = recentLines
+        Personality.tune(recent: lines, kidMode: store.state.kidMode) { [weak self] result in
+            guard let self else { return }
+            self.tuning = false
+            var st = result?.state ?? Personality.state
+            st.turnsSinceTune = 0
+            let today = Store.dayKey()
+            let note = result.map { $0.changed && !$0.reason.isEmpty && st.lastNoteDay != today } ?? false
+            if note { st.lastNoteDay = today }
+            Personality.state = st
+            if result?.changed == true { self.brain.refreshPrompt() }
+            if note, let reason = result?.reason {      // at most once a day, said naturally
+                DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                    self.pet.say(reason, duration: 5, speak: false)
+                    if self.chat.isOpen { self.chat.append(role: .dino, reason) }
+                }
+            }
+        }
+    }
+
+    private func setPreset(_ id: String) {
+        let pr = Personality.preset(id)
+        var st = Personality.state
+        st.preset = id
+        st.traits = pr.traits
+        Personality.state = st
+        store.state.activity = pr.activity          // playful presets move around more
+        brain.refreshPrompt()
+        pet.celebrate()
+        dinoSays("좋아! 이제 나는 \(pr.label.dropFirst(2))야! \(pr.how)")
+    }
+
+    @objc func menuPreset(_ sender: NSMenuItem) { setPreset(Personality.presets[sender.tag].id) }
+
+    @objc func menuWhoAmI() {
+        openChat()
+        guard !brain.busy else { return }
+        chat.append(role: .me, "🎭 지금 내 성격은?")
+        pet.emote = .think
+        chat.setStatus("생각하는 중")
+        chat.setBusy(true)
+        brain.send("지금 네 성격이 어떤지, 그리고 요즘 나한테 맞춰 달라진 점이 있으면 친구 말투로 2~3문장으로 설명해 줘. 숫자는 말하지 마.")
+    }
+
+    @objc func menuForgetLearned() {
+        var st = Personality.state
+        st.traits = Personality.preset(st.preset).traits
+        st.facts = []
+        st.formal = false
+        st.turnsSinceTune = 0
+        Personality.state = st
+        brain.refreshPrompt()
+        pet.say("배운 건 다 잊었어! 처음처럼 다시 알아 갈게 🦖", duration: 4)
     }
 
     // MARK: Waiting for a quiet moment (computer use)
@@ -639,6 +751,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         move.submenu = msub
         m.addItem(move)
         m.addItem(.separator())
+        let persona = NSMenuItem(title: "🎭 성격", action: nil, keyEquivalent: "")
+        let psub = NSMenu()
+        for (i, pr) in Personality.presets.enumerated() {
+            let it = item(pr.label, #selector(menuPreset(_:)))
+            it.tag = i
+            it.state = s.personality.preset == pr.id ? .on : .off
+            psub.addItem(it)
+        }
+        psub.addItem(.separator())
+        psub.addItem(item("지금 내 성격은?", #selector(menuWhoAmI)))
+        psub.addItem(item("배운 것 초기화", #selector(menuForgetLearned)))
+        persona.submenu = psub
+        m.addItem(persona)
         m.addItem(item("🎨 외형 바꾸기…", #selector(menuDesign)))
         if s.customLook != nil { m.addItem(item("🦖 공룡으로 되돌리기", #selector(menuDinoLook))) }
         let decor = item("성장 장식 보이기 (목도리·날개·왕관)", #selector(menuDecor)); decor.state = s.showDecor ? .on : .off

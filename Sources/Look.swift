@@ -120,61 +120,17 @@ enum Designer {
         return rep.representation(using: .png, properties: [:])
     }
 
-    /// One-shot call to `claude -p` without tools (works in kid mode). `completion` runs on the main queue.
+    /// One-shot call to the AI without tools (works in kid mode). `completion` runs on the main queue.
     static func generate(description: String?, image: Data?, completion: @escaping (CustomLook?, String?) -> Void) {
-        guard let claude = Brain.findClaude() else {
-            completion(nil, "Claude Code(claude)를 찾을 수 없어요."); return
-        }
         var content: [[String: Any]] = []
         if let image {
             content.append(["type": "image", "source": ["type": "base64", "media_type": "image/png", "data": image.base64EncodedString()]])
         }
         let ask = (description?.isEmpty == false ? description! : "이 그림과 비슷한 모습으로 만들어 줘.")
         content.append(["type": "text", "text": "이런 모습의 캐릭터를 그려 줘: \(ask)\nJSON만 출력해."])
-        let msg: [String: Any] = ["type": "user", "message": ["role": "user", "content": content]]
-
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: claude)
-        p.arguments = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-                       "--tools", "", "--append-system-prompt", prompt]
-        p.currentDirectoryURL = URL(fileURLWithPath: NSTemporaryDirectory())
-        var env = ProcessInfo.processInfo.environment
-        let home = NSHomeDirectory()
-        env["PATH"] = (["\(home)/.local/bin", "/usr/local/bin", "/opt/homebrew/bin", "\(home)/.npm-global/bin"]
-                       + [env["PATH"] ?? "/usr/bin:/bin"]).joined(separator: ":")
-        p.environment = env
-        let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
-        p.standardInput = inPipe; p.standardOutput = outPipe; p.standardError = errPipe
-
-        DispatchQueue.global().async {
-            func finish(_ look: CustomLook?, _ err: String?) { DispatchQueue.main.async { completion(look, err) } }
-            do { try p.run() } catch { finish(nil, error.localizedDescription); return }
-            if var data = try? JSONSerialization.data(withJSONObject: msg) {
-                data.append(0x0A)
-                try? inPipe.fileHandleForWriting.write(contentsOf: data)
-            }
-            try? inPipe.fileHandleForWriting.close()
-            let killer = DispatchWorkItem { if p.isRunning { p.terminate() } }
-            DispatchQueue.global().asyncAfter(deadline: .now() + 180, execute: killer)
-            let out = outPipe.fileHandleForReading.readDataToEndOfFile()
-            let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-            p.waitUntilExit()
-            killer.cancel()
-            var reply = ""
-            for line in out.split(separator: 0x0A) {
-                guard let o = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any] else { continue }
-                if o["type"] as? String == "result", let r = o["result"] as? String { reply = r }
-                else if o["type"] as? String == "assistant", reply.isEmpty,
-                        let c = (o["message"] as? [String: Any])?["content"] as? [[String: Any]] {
-                    reply += c.compactMap { $0["text"] as? String }.joined()
-                }
-            }
-            if ProcessInfo.processInfo.environment["DINOPET_DEBUG"] != nil { FileHandle.standardError.write(Data(("REPLY\n" + reply + "\n").utf8)) }
-            if let look = parse(reply) { finish(look, nil) }
-            else {
-                let why = reply.isEmpty ? String(errText.suffix(300)) : "그림 형식이 맞지 않았어요."
-                finish(nil, why.isEmpty ? "응답이 없었어요." : why)
-            }
+        OneShot.run(system: prompt, content: content) { reply, error in
+            guard let reply else { completion(nil, error); return }
+            if let look = parse(reply) { completion(look, nil) } else { completion(nil, "그림 형식이 맞지 않았어요.") }
         }
     }
 

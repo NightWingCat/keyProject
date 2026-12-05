@@ -17,7 +17,8 @@ public sealed class App : ApplicationContext
     readonly System.Windows.Forms.Timer actionTimer = new() { Interval = 250 };
     bool announcedWait;
     readonly List<string> turnSteps = new();
-    bool askingName;
+    bool askingName, askingPersona, tuning;
+    readonly List<string> recentLines = new();     // recent conversation, for personality tuning
     DateTime lastHungryNudge = DateTime.Now;
     string bedtimeNudgedDay = "";
     static readonly Random Rng = new();
@@ -49,7 +50,11 @@ public sealed class App : ApplicationContext
             pet.Emote = Emote.None;
             chat.Append(ChatForm.Role.System, "새 대화를 시작했어.");
         };
-        chat.OnChatClosed = () => pet.Leash = null;
+        chat.OnChatClosed = () =>
+        {
+            pet.Leash = null;
+            if (Personality.State.TurnsSinceTune >= 2) RunTune();
+        };
         chat.OnApproval = AnswerPermission;
         chat.OnChip = Chip;
         chat.OnChoice = DesignChoice;
@@ -217,8 +222,23 @@ public sealed class App : ApplicationContext
             PetForm.After(2000, () => { if (pet.Emote == Emote.Heart) pet.Emote = Emote.None; });
             DinoSays($"{name}! 멋진 이름이다! 이제 우리는 친구야 🦖 나랑 이야기하고, 퀴즈도 하고, 밥도 같이 먹자!");
             chat.RefreshHeader();
+            askingPersona = true;
+            PetForm.After(1200, () => DinoSays($"그런데 {name}는 어떤 친구가 좋아? 다정한 단짝, 장난꾸러기, 차분한 조언자, 열정 응원단, 호기심 탐험가 중에 골라 줘! (아무거나 괜찮으면 그냥 말 걸어 줘)"));
             return;
         }
+        if (askingPersona)
+        {
+            askingPersona = false;
+            var picks = new[] { ("단짝", "buddy"), ("다정", "buddy"), ("장난", "prankster"), ("조언", "advisor"), ("차분", "advisor"),
+                                ("응원", "cheer"), ("열정", "cheer"), ("탐험", "explorer"), ("호기심", "explorer") };
+            var hit = picks.FirstOrDefault(x => text.Contains(x.Item1));
+            if (hit.Item2 != null) { SetPreset(hit.Item2); return; }
+        }
+        recentLines.Add("친구: " + Trunc(text, 200));
+        if (recentLines.Count > 40) recentLines.RemoveRange(0, recentLines.Count - 40);
+        Personality.State.TurnsSinceTune++;
+        store.Save();
+        if (Personality.State.TurnsSinceTune >= 6) RunTune();
         if (Designer.IsRequest(text)) { StartDesign(text, null); return; }
         Grew(Companion.AddBond(Companion.Reason.Chat));
         pet.Emote = Emote.Think;
@@ -249,6 +269,7 @@ public sealed class App : ApplicationContext
         switch (e)
         {
             case Brain.Text t:
+                recentLines.Add("디노: " + Trunc(t.Value, 200));
                 chat.Append(ChatForm.Role.Dino, t.Value);
                 pet.TalkingUntil = DateTime.Now.AddSeconds(Math.Min(4, 0.8 + t.Value.Length / 40.0));
                 Speaker.Speak(t.Value);
@@ -312,6 +333,68 @@ public sealed class App : ApplicationContext
         brain.Respond(id, allow, input);
         pet.Emote = Emote.Think;
         chat.Append(ChatForm.Role.System, allow ? $"✅ 허용함: {ActionQueue.Friendly(tool)}" + (always ? " (이 대화 동안 항상)" : "") : $"❌ 거부함: {ActionQueue.Friendly(tool)}");
+    }
+
+    // MARK: Personality
+
+    /// Lets the AI look at the recent conversation and nudge the traits (validated in Personality.Apply).
+    void RunTune()
+    {
+        if (tuning || recentLines.Count < 2) return;
+        tuning = true;
+        Personality.Tune(recentLines.ToList(), store.State.KidMode, SynchronizationContext.Current, result =>
+        {
+            tuning = false;
+            var st = result?.State ?? Personality.State.Clone();
+            st.TurnsSinceTune = 0;
+            string today = Store.DayKey();
+            bool note = result != null && result.Changed && result.Reason.Length > 0 && st.LastNoteDay != today;
+            if (note) st.LastNoteDay = today;
+            Personality.State = st;
+            if (result?.Changed == true) brain.RefreshPrompt();
+            if (note)
+                PetForm.After(2000, () =>                // at most once a day, said naturally
+                {
+                    pet.Say(result.Reason, 5, speak: false);
+                    if (chat.IsOpen) chat.Append(ChatForm.Role.Dino, result.Reason);
+                });
+        });
+    }
+
+    void SetPreset(string id)
+    {
+        var pr = Personality.Get(id);
+        var st = Personality.State.Clone();
+        st.Preset = id;
+        st.Traits = new(pr.Traits);
+        Personality.State = st;
+        store.Update(s => s.Activity = pr.Activity);    // playful presets move around more
+        brain.RefreshPrompt();
+        pet.Celebrate();
+        DinoSays($"좋아! 이제 나는 {Personality.ShortLabel(pr)}야! {pr.How}");
+    }
+
+    void WhoAmI()
+    {
+        OpenChat();
+        if (brain.Busy) return;
+        chat.Append(ChatForm.Role.Me, "🎭 지금 내 성격은?");
+        pet.Emote = Emote.Think;
+        chat.SetStatus("생각하는 중");
+        chat.SetBusy(true);
+        brain.Send("지금 네 성격이 어떤지, 그리고 요즘 나한테 맞춰 달라진 점이 있으면 친구 말투로 2~3문장으로 설명해 줘. 숫자는 말하지 마.");
+    }
+
+    void ForgetLearned()
+    {
+        var st = Personality.State.Clone();
+        st.Traits = new(Personality.Get(st.Preset).Traits);
+        st.Facts = new();
+        st.Formal = false;
+        st.TurnsSinceTune = 0;
+        Personality.State = st;
+        brain.RefreshPrompt();
+        pet.Say("배운 건 다 잊었어! 처음처럼 다시 알아 갈게 🦖", 4);
     }
 
     // MARK: Waiting for a quiet moment (computer use)
@@ -521,6 +604,16 @@ public sealed class App : ApplicationContext
         move.DropDownItems.Add(Item("전체 (바탕화면 어디든 걸어요)", () => SetMoveRule("desktop"), desktop));
         m.Items.Add(move);
         m.Items.Add(new ToolStripSeparator());
+        var persona = new ToolStripMenuItem("🎭 성격");
+        foreach (var pr in Personality.Presets)
+        {
+            string id = pr.Id;
+            persona.DropDownItems.Add(Item(pr.Label, () => SetPreset(id), Personality.State.Preset == pr.Id));
+        }
+        persona.DropDownItems.Add(new ToolStripSeparator());
+        persona.DropDownItems.Add(Item("지금 내 성격은?", WhoAmI));
+        persona.DropDownItems.Add(Item("배운 것 초기화", ForgetLearned));
+        m.Items.Add(persona);
         m.Items.Add(Item("🎨 외형 바꾸기…", DesignFromMenu));
         if (s.CustomLook != null) m.Items.Add(Item("🦖 공룡으로 되돌리기", BackToDino));
         m.Items.Add(Item("성장 장식 보이기 (목도리·날개·왕관)", () => store.Update(x => x.ShowDecor = !x.ShowDecor), s.ShowDecor));
