@@ -6,6 +6,36 @@ namespace DinoPet;
 static class Native
 {
     [DllImport("kernel32.dll")] public static extern bool AttachConsole(int pid);   // print to the cmd window that started us
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    /// Pop up a right-click menu from a window that never takes focus (the pet, friend dinos).
+    /// Windows only closes a menu on an outside click when its app is in the foreground, and these
+    /// windows are WS_EX_NOACTIVATE, so: bring the menu itself to the foreground, and as a backstop
+    /// close it when a mouse button goes down anywhere outside it.
+    public static void ShowMenu(System.Windows.Forms.ContextMenuStrip menu, Point at)
+    {
+        menu.Show(at);
+        SetForegroundWindow(menu.Handle);
+        var watch = new System.Windows.Forms.Timer { Interval = 50 };
+        bool wasDown = System.Windows.Forms.Control.MouseButtons != System.Windows.Forms.MouseButtons.None;
+        watch.Tick += (_, _) =>
+        {
+            if (!menu.Visible || menu.IsDisposed) { watch.Stop(); watch.Dispose(); return; }
+            bool down = System.Windows.Forms.Control.MouseButtons != System.Windows.Forms.MouseButtons.None;
+            if (down && !wasDown && !OverMenu(menu, System.Windows.Forms.Cursor.Position)) { menu.Close(System.Windows.Forms.ToolStripDropDownCloseReason.AppClicked); }
+            wasDown = down;
+        };
+        watch.Start();
+    }
+
+    /// The menu or one of its open submenus is under the point.
+    public static bool OverMenu(System.Windows.Forms.ToolStripDropDown d, Point p)
+    {
+        if (d.Visible && d.Bounds.Contains(p)) return true;
+        foreach (System.Windows.Forms.ToolStripItem it in d.Items)
+            if (it is System.Windows.Forms.ToolStripDropDownItem di && di.DropDown.Visible && OverMenu(di.DropDown, p)) return true;
+        return false;
+    }
     public const int WS_EX_LAYERED = 0x80000, WS_EX_TOOLWINDOW = 0x80, WS_EX_NOACTIVATE = 0x08000000,
                      WS_EX_TOPMOST = 0x8, WS_EX_TRANSPARENT = 0x20;
 

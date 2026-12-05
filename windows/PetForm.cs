@@ -227,7 +227,7 @@ public sealed class PetForm : Form
         if (e.Button == MouseButtons.Right)
         {
             var menu = MenuProvider?.Invoke();
-            menu?.Show(Cursor.Position);
+            if (menu != null) Native.ShowMenu(menu, Cursor.Position);   // closes on a click outside, too
             return;
         }
         if (e.Button != MouseButtons.Left) return;

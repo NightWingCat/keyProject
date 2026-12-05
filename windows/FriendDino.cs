@@ -88,7 +88,7 @@ public sealed class FriendDino : Form
         };
         pic.MouseUp += (_, e) =>
         {
-            if (e.Button == MouseButtons.Right) { MenuFor?.Invoke(this)?.Show(Cursor.Position); return; }
+            if (e.Button == MouseButtons.Right) { if (MenuFor?.Invoke(this) is ContextMenuStrip m) Native.ShowMenu(m, Cursor.Position); return; }
             if (e.Button != MouseButtons.Left || dragStart == null) return;
             dragStart = null;
             if (dragged) Moved?.Invoke(this); else Clicked?.Invoke(this);
