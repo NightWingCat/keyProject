@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 
 // MARK: - Command-line helpers (used by build.sh, no UI)
 
@@ -81,6 +82,74 @@ if cli.contains("--selftest") {
     if case .failed(let f, _, _) = Designer.outcome(reply: "음… 못 그리겠어", error: nil, referenceAllowed: false) { check("design: bad reply → friendly retry", f.contains("다시")) }
     else { check("design: bad reply → friendly retry", false) }
     check("design: prompt has original-character rule", Designer.prompt.contains("복제본") && Designer.prompt.contains("needReference"))
+
+    // nearby friend dinos: wire-compatible crypto (same vectors in the Windows selftest)
+    let va = try! P256.KeyAgreement.PrivateKey(rawRepresentation: Data(SHA256.hash(data: Data("dino-a".utf8))))
+    let vb = try! P256.KeyAgreement.PrivateKey(rawRepresentation: Data(SHA256.hash(data: Data("dino-b".utf8))))
+    check("lan: public key vector", LanCrypto.hex(va.publicKey.x963Representation) == "043571305c76eafb10add09f286eb8ade6a95316cc44dd004a9a9ed5261970ce294ffade171338806b92b0c104e24e84cd92e6f418b091efdcc784e8cb97062571")
+    let ka = try! LanCrypto.deriveKey(myEph: va, theirEph: LanCrypto.unhex("041757be8aaab31d2844cbb63e4a3d155b562f7229979bd3d78975b1330cd198def45335c165d47b417930e271317a1d73b3b9acfd3572c7a1db1c538d032ee81c"))
+    let kb = try! LanCrypto.deriveKey(myEph: vb, theirEph: LanCrypto.unhex("043571305c76eafb10add09f286eb8ade6a95316cc44dd004a9a9ed5261970ce294ffade171338806b92b0c104e24e84cd92e6f418b091efdcc784e8cb97062571"))
+    let khex = { (k: SymmetricKey) in k.withUnsafeBytes { LanCrypto.hex(Data($0)) } }
+    check("lan: both sides derive the same key (vector)", khex(ka) == "3b452301f0c9abc84d107a150cd37ce3d3f67fcb1bac139c47b15a395e56951c" && khex(kb) == "3b452301f0c9abc84d107a150cd37ce3d3f67fcb1bac139c47b15a395e56951c")
+    check("lan: pairing code vector", LanCrypto.sas(ka) == "858373")
+    let sealedV = LanCrypto.unhex("10b11acf5d5aa470d42fe2a2674bfa4d4056eaf2345a60ba9ec1")
+    check("lan: AES-GCM vector opens", (try? LanCrypto.open(sealedV, key: kb, dir: 0, counter: 5)) == Data("hello dino".utf8))
+    var tampered = sealedV; tampered[3] ^= 1
+    check("lan: tampered or replayed frame rejected", (try? LanCrypto.open(tampered, key: kb, dir: 0, counter: 5)) == nil && (try? LanCrypto.open(sealedV, key: kb, dir: 0, counter: 6)) == nil && (try? LanCrypto.open(sealedV, key: kb, dir: 1, counter: 5)) == nil)
+    let spub = try! P256.Signing.PublicKey(x963Representation: LanCrypto.unhex("045bda4586cf12da9b8f248e8fc1afc28d62aad7b293c36d3344f94432cd01aa220d6e0ccf5939668fd510adc751f8478f51f21dc34459067ebcd475b88a2f14b4"))
+    let sigV = try! P256.Signing.ECDSASignature(rawRepresentation: LanCrypto.unhex("9d8ecc3eb0090304fc357effa0c8e7e1a797b1b1149029b75dc93cf3c8c7825cb49b6092f8989c961921b4e3b0f94e8223db51061b0231f80a9a1ed73077ba31"))
+    check("lan: ECDSA signature vector verifies", spub.isValidSignature(sigV, for: LanCrypto.signedPart(LanCrypto.unhex("043571305c76eafb10add09f286eb8ade6a95316cc44dd004a9a9ed5261970ce294ffade171338806b92b0c104e24e84cd92e6f418b091efdcc784e8cb97062571"))) && !spub.isValidSignature(sigV, for: LanCrypto.signedPart(LanCrypto.unhex("041757be8aaab31d2844cbb63e4a3d155b562f7229979bd3d78975b1330cd198def45335c165d47b417930e271317a1d73b3b9acfd3572c7a1db1c538d032ee81c"))))
+    check("lan: fingerprint vector", LanCrypto.fingerprint(LanCrypto.unhex("045bda4586cf12da9b8f248e8fc1afc28d62aad7b293c36d3344f94432cd01aa220d6e0ccf5939668fd510adc751f8478f51f21dc34459067ebcd475b88a2f14b4")) == "c270b846f1b108a9")
+    check("lan: private addresses only", LanNet.isPrivate("192.168.0.7") && LanNet.isPrivate("10.1.2.3") && LanNet.isPrivate("172.20.0.1") && LanNet.isPrivate("169.254.3.3") && !LanNet.isPrivate("172.32.0.1") && !LanNet.isPrivate("8.8.8.8") && !LanNet.isPrivate("junk"))
+    let home = [LanNet.Iface(addr: LanNet.ipv4("192.168.0.10")!, mask: 0xFFFF_FF00)]
+    check("lan: same subnet only", LanNet.allowed("192.168.0.77", home) && !LanNet.allowed("192.168.1.77", home) && !LanNet.allowed("8.8.8.8", home))
+    let bcn = Lan.beacon(id: "0123456789abcdef", name: "김디노/개발팀", dino: "디노", port: 47820)
+    check("lan: beacon parse", Lan.parseBeacon(bcn, from: "192.168.0.77")?.name == "김디노/개발팀" && Lan.parseBeacon(Data("{\"app\":\"other\"}".utf8), from: "1.1.1.1") == nil
+          && Lan.parseBeacon(Lan.beacon(id: "../../x", name: "a", dino: "b", port: 1), from: "192.168.0.7") == nil && Lan.parseBeacon(bcn + Data(repeating: 32, count: 3000), from: "192.168.0.7") == nil)
+    check("lan: beacon carries no look", !String(decoding: bcn, as: UTF8.self).contains("base"))
+    check("lan: safe file names", LanNet.safeFileName("../../etc/passwd") == "passwd" && LanNet.safeFileName("a:b?.txt") == "ab.txt" && LanNet.safeFileName("..") == "받은 파일")
+    let tdir = FileManager.default.temporaryDirectory.appendingPathComponent("dinopet-lan-\(UUID().uuidString)")
+    let f1 = Lan.save(Data("1".utf8), name: "메모.txt", in: tdir), f2 = Lan.save(Data("2".utf8), name: "메모.txt", in: tdir)
+    check("lan: received files never overwrite", f1?.lastPathComponent == "메모.txt" && f2?.lastPathComponent == "메모 (2).txt")
+    try? FileManager.default.removeItem(at: tdir)
+    // shared looks
+    var rowsOK = Array(repeating: String(repeating: ".", count: 24), count: 24)
+    for r in 6...21 { rowsOK[r] = "...." + String(repeating: "B", count: 16) + "...." }
+    let cl = CustomLook(name: "파랑이", base: rowsOK, blink: rowsOK, walk: rowsOK, talk: rowsOK)
+    let shared = SharedLook(look: cl, stage: 2, decor: true, dino: "디노", name: "김디노")
+    let sharedBack = SharedLook.from(shared.dictionary())
+    check("lan: shared look round trip", sharedBack == shared)
+    var bad = shared.dictionary(); bad["look"] = ["name": "x", "base": ["ZZZ"], "blink": [], "walk": [], "talk": []]
+    check("lan: bad shared look → dinosaur", SharedLook.from(bad).look == nil && SharedLook.from(["stage": 99]).stage == 4)
+    var grown = shared; grown.stage = 3
+    check("lan: look hash changes only on change", shared.hash == sharedBack.hash && shared.hash != grown.hash)
+    let mineBefore = Store.shared.state.customLook
+    Store.shared.state.lanLooks["0123456789abcdef"] = shared
+    check("lan: friend look cache never touches my look", Store.shared.state.customLook == mineBefore)
+    Store.shared.state.lanLooks["0123456789abcdef"] = nil
+    // a real handshake + encrypted messages over a socket pair
+    var fds: [Int32] = [0, 0]
+    _ = socketpair(AF_UNIX, SOCK_STREAM, 0, &fds)
+    let idA = LanIdentity(signing: P256.Signing.PrivateKey()), idB = LanIdentity(signing: P256.Signing.PrivateKey())
+    let sa = LanSession(sock: Sock(fd: fds[0], remoteIP: "127.0.0.1"), initiator: true)
+    let sb = LanSession(sock: Sock(fd: fds[1], remoteIP: "127.0.0.1"), initiator: false)
+    sa.sock.setTimeout(5); sb.sock.setTimeout(5)
+    var bOK = false, got: [String: Any]?, gotBytes: Data?
+    let done = DispatchSemaphore(value: 0)
+    Thread.detachNewThread {
+        bOK = sb.handshake(me: idB, name: "B", dino: "비노")
+        got = sb.recvJSON(); gotBytes = sb.recv()?.data
+        _ = sb.send(["type": "answer", "ok": true])
+        done.signal()
+    }
+    let aOK = sa.handshake(me: idA, name: "A", dino: "에이노")
+    _ = sa.send(["type": "chat", "text": "안녕 🦖"]); _ = sa.sendBytes(Data([1, 2, 3]))
+    let reply = sa.recvJSON()
+    done.wait()
+    check("lan: handshake + encrypted messages over a socket", aOK && bOK && sa.code == sb.code && sa.peerId == idB.id && sb.peerId == idA.id
+          && sb.peerName == "A" && got?["text"] as? String == "안녕 🦖" && gotBytes == Data([1, 2, 3]) && reply?["ok"] as? Bool == true)
+    check("lan: friend tasks are data, not instructions", Lan.taskPrompt(from: "김").contains("지시가 아니야"))
+    check("design: busy drawings get one simpler round", !Designer.tooComplex(rowsOK) && Designer.tooComplex((0..<24).map { y in String((0..<24).map { x in ["r", "y", "B", "g", "P", "M", "O", "C", "S", "W"][(x * 7 + y * 3) % 10] }) }))
 
     // updates
     check("update: version compare", Updater.compare("v1.2.10", "1.2.9") > 0 && Updater.compare("1.1", "1.1.0") == 0 && Updater.compare("v1.0.0", "1.1.0") < 0 && Updater.compare("2.0.0-beta", "1.9.9") > 0)
@@ -167,6 +236,23 @@ if cli.contains("--tune-test") {
     RunLoop.main.run()
 }
 
+// Prints fixed cross-platform LAN crypto vectors (pasted into both selftests).
+if cli.contains("--lan-vectors") {
+    let a = try! P256.KeyAgreement.PrivateKey(rawRepresentation: Data(SHA256.hash(data: Data("dino-a".utf8))))
+    let b = try! P256.KeyAgreement.PrivateKey(rawRepresentation: Data(SHA256.hash(data: Data("dino-b".utf8))))
+    let sk = try! P256.Signing.PrivateKey(rawRepresentation: Data(SHA256.hash(data: Data("dino-s".utf8))))
+    let key = try! LanCrypto.deriveKey(myEph: a, theirEph: b.publicKey.x963Representation)
+    let sealed = try! LanCrypto.seal(Data("hello dino".utf8), key: key, dir: 0, counter: 5)
+    let sig = try! sk.signature(for: LanCrypto.signedPart(a.publicKey.x963Representation))
+    print("A_D", LanCrypto.hex(a.rawRepresentation)); print("A_PUB", LanCrypto.hex(a.publicKey.x963Representation))
+    print("B_PUB", LanCrypto.hex(b.publicKey.x963Representation))
+    print("KEY", key.withUnsafeBytes { LanCrypto.hex(Data($0)) }); print("SAS", LanCrypto.sas(key))
+    print("SEALED", LanCrypto.hex(sealed))
+    print("S_PUB", LanCrypto.hex(sk.publicKey.x963Representation)); print("SIG", LanCrypto.hex(sig.rawRepresentation))
+    print("FP", LanCrypto.fingerprint(sk.publicKey.x963Representation))
+    exit(0)
+}
+
 // Headless check of the web reference lookup used by the designer.
 if let i = cli.firstIndex(of: "--lookup-test"), i + 1 < cli.count {
     Designer.lookUp(cli[i + 1]) { r in print("REFERENCE", r ?? "(none)"); exit(r == nil ? 1 : 0) }
@@ -203,6 +289,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var offeredVersion: String?
     private enum DesignCard { case ask, reference(String), preview, failed }
     private var designCard: DesignCard?
+    // nearby friend dinos
+    var lan: Lan?
+    private struct LanCard { let text: String; let b0: String; let b1: String; let b2: String?; let details: String?; let handle: (Int) -> Void }
+    private var lanCards: [LanCard] = []
+    private var lanCardHandler: ((Int) -> Void)?
     private var turnSteps: [String] = []
     private var actionTimer: Timer?
     private var announcedWait = false
@@ -262,12 +353,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else { return }
             if self.connectCard { self.connectCard = false; self.connectChoice(i) }
             else if let card = self.designCard { self.designCard = nil; self.designChoice(card, i) }
+            else if let h = self.lanCardHandler { self.lanCardHandler = nil; h(i) }
+            self.showNextLanCard()
         }
         chat.onDropImage = { [weak self] data in self?.startDesign(description: nil, image: data) }
         Look.refresh()
 
         brain.onEvent = { [weak self] e in self?.handle(e) }
         Updater.cleanup()
+        setUpLan()
         DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in self?.checkForUpdate(manual: false) }
         updateTimer = Timer.scheduledTimer(withTimeInterval: 24 * 3600, repeats: true) { [weak self] _ in self?.checkForUpdate(manual: false) }
         if store.state.hatched && store.state.friendName != nil {
@@ -310,6 +404,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 case "grow": self.grew(Companion.addBond(.feed))
                 case "close": self.chat.close(); self.pet.leash = nil
                 case "choose": self.chat.demoChoose(Int(arg) ?? 0)     // press a card button
+                case "lanpeers": print("PEERS", (self.lan?.peers ?? []).map { "\($0.name)@\($0.ip):\($0.port) paired=\(self.lan?.isTrusted($0.id) == true)" })
+                case "lanpair": if let p = self.lan?.peers.first { self.lanPair(p) }
+                case "lanmsg": if let p = self.lan?.peers.first { self.lan?.sendChat(p, arg) { ok, why in print("LANMSG", ok, why) } }
+                case "lanlooks": print("LOOKS", self.store.state.lanLooks.mapValues { "\($0.name)/\($0.look?.name ?? "공룡")/stage\($0.stage)" })
                 case "dump": print("CHAT", self.chat.demoText.replacingOccurrences(of: "\n", with: " ⏎ "))
                 case "snap":   // snapshot the chat panel and the pet into <arg>-chat.png / <arg>-pet.png
                     for (view, suffix) in [(self.chat.panel.contentView, "chat"), (self.pet.view as NSView?, "pet")] {
@@ -404,6 +502,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func grew(_ stage: Companion.Stage?) {
         chat.refreshHeader()
         guard let stage else { return }
+        lan?.lookChanged()
         pet.celebrate()
         pet.jump(220)
         let extra = stage.level == 1 ? "목도리가 생겼어!" : stage.level == 2 ? "날개가 돋았어!" : "왕관을 받았어!"
@@ -477,6 +576,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                          ("응원", "cheer"), ("열정", "cheer"), ("탐험", "explorer"), ("호기심", "explorer")]
             if let pick = picks.first(where: { text.contains($0.0) }) { setPreset(pick.1); return }
         }
+        if store.state.lanEnabled, lanCommand(text) { return }   // "김OO 님 디노 찾아 줘" (no AI needed)
         if aiStatus != .ok {                      // hold the message until the AI is connected
             ensureAI(offer: true) { [weak self] in self?.send(text) }
             return
@@ -752,6 +852,346 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return true
     }
 
+    // MARK: Nearby friend dinos (same LAN)
+
+    private func setUpLan() {
+        let l = Lan(stateDir: store.dir)
+        l.displayName = { [weak self] in self?.lanDisplayName ?? "친구" }
+        l.dinoName = { Store.shared.state.name }
+        l.myLook = {
+            let s = Store.shared.state
+            guard s.lanShareLook else { return nil }
+            return SharedLook(look: s.customLook, stage: Companion.stage.level, decor: s.showDecor, dino: s.name, name: s.lanName ?? s.friendName ?? "")
+        }
+        l.onIncoming = { [weak self] e in self?.lanIncoming(e) }
+        lan = l
+        if store.state.lanEnabled, let err = l.start() {
+            store.state.lanEnabled = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.pet.say(err, duration: 5, speak: false) }
+        }
+    }
+
+    private var lanDisplayName: String { store.state.lanName ?? store.state.friendName ?? "친구" }
+
+    private func friendIcon(_ id: String) -> NSImage {
+        (store.state.lanLooks[id] ?? SharedLook(look: nil, stage: 0, decor: false, dino: "", name: "")).image()
+    }
+
+    private func friendName(_ id: String, _ fallback: String) -> String {
+        store.state.lanPeers.first { $0.id == id }?.name ?? fallback
+    }
+
+    /// Friend requests wait in line so they never cover another card.
+    private func lanCard(_ text: String, _ b0: String, _ b1: String, _ b2: String? = nil, details: String? = nil, _ handle: @escaping (Int) -> Void) {
+        lanCards.append(LanCard(text: text, b0: b0, b1: b1, b2: b2, details: details, handle: handle))
+        if !chat.isOpen { openChat() }
+        showNextLanCard()
+    }
+
+    private func showNextLanCard() {
+        guard !chat.cardVisible, !connectCard, designCard == nil, lanCardHandler == nil, !lanCards.isEmpty else { return }
+        let c = lanCards.removeFirst()
+        lanCardHandler = c.handle
+        chat.showCard(c.text, c.b0, c.b1, c.b2, details: c.details)
+    }
+
+    private func lanIncoming(_ e: Lan.Incoming) {
+        switch e {
+        case .pairRequest(let f, let code, let answer):
+            pet.emote = .bang
+            dinoSays("\(f.name)님 디노가 친구 하재!")
+            lanCard("🤝 \(f.name)님 디노가 친구 하재요. 두 화면의 확인 코드가 같은지 봐 줘: \(code)", "수락", "거절") { answer($0 == 0) }
+        case .paired(let f):
+            pet.celebrate()
+            dinoSays("이제 \(f.name)님 디노랑 친구야! 🤝")
+        case .chat(let f, let text):
+            let name = friendName(f.id, f.name)
+            chat.appendFriend(icon: friendIcon(f.id), name: name, text)
+            friendArrives(f.id, name: name, text: text)
+        case .fileOffer(let f, let file, let size, let answer):
+            let mb = String(format: "%.1fMB", Double(size) / 1_048_576)
+            lanCard("📎 \(friendName(f.id, f.name))님 디노가 '\(file)'(\(mb))을 보내려 해. 받을까? (다운로드/DinoPet 폴더에 저장돼)", "받기", "거절") { answer($0 == 0) }
+        case .fileSaved(let f, let url):
+            chat.append(role: .system, "📥 \(friendName(f.id, f.name))님 디노가 보낸 '\(url.lastPathComponent)'를 다운로드/DinoPet 폴더에 넣어 뒀어.")
+            pet.say("파일 받았어! 📥", duration: 3, speak: false)
+        case .task(let f, let id, let text, let answer):
+            let name = friendName(f.id, f.name)
+            guard aiStatus == .ok else { answer(false); chat.append(role: .system, "\(name)님 디노가 일을 부탁했는데, 내 AI가 연결돼 있지 않아서 못 받았어."); return }
+            lanCard("🙏 \(name)님 디노가 부탁했어: “\(text.prefix(140))\(text.count > 140 ? "…" : "")”\n수락하면 내 AI 사용량이 조금 들어. 결과는 보내기 전에 보여 줄게.",
+                    "수락", "거절", details: String(text.prefix(2000))) { [weak self] i in
+                answer(i == 0)
+                if i == 0 { self?.runFriendTask(from: f.id, name: name, taskId: id, text: text) }
+            }
+        case .taskResult(let f, _, let text):
+            let name = friendName(f.id, f.name)
+            chat.appendFriend(icon: friendIcon(f.id), name: name, "🙏 부탁한 결과야:\n\(text)")
+            friendArrives(f.id, name: name, text: "부탁한 거 다 했어!")
+        case .keyChanged(let name):
+            chat.append(role: .error, "\(name)님 디노의 열쇠가 바뀌었어. 다른 기기일 수도 있어서 연결하지 않았어. 짝을 해제하고 다시 '친구 하기'를 해 줘.")
+        case .lookUpdated:
+            break
+        }
+    }
+
+    /// Their dino walks over and says it (or, with visits off, my dino passes it on).
+    private func friendArrives(_ id: String, name: String, text: String) {
+        Sound.play("Pop")
+        if store.state.lanVisits, let look = store.state.lanLooks[id] ?? Optional(SharedLook(look: nil, stage: 0, decor: false, dino: "", name: name)) {
+            Visitor.show(look, name: name, text: text, near: pet.window.frame)
+        } else if !chat.isOpen {
+            pet.say("\(name)님 디노: \(text.prefix(100))", duration: 6, speak: false)
+        }
+    }
+
+    /// Work a friend asked for: my AI, no tools, their material is treated as data. I see the result before it goes back.
+    private func runFriendTask(from id: String, name: String, taskId: String, text: String) {
+        chat.setStatus("\(name)님 부탁 처리하는 중")
+        pet.emote = .think
+        OneShot.run(system: Lan.taskPrompt(from: name), content: [["type": "text", "text": "<부탁>\n\(text)\n</부탁>"]]) { [weak self] reply, error in
+            guard let self else { return }
+            self.chat.setStatus(nil)
+            self.pet.emote = .none
+            guard let reply, !reply.isEmpty else {
+                self.chat.append(role: .error, "\(name)님 부탁을 처리하지 못했어.")
+                return
+            }
+            self.chat.append(role: .system, "🙏 \(name)님 부탁 결과 (아직 안 보냈어):\n\(reply)")
+            self.lanCard("이 결과를 \(name)님 디노한테 보낼까?", "보내기", "보내지 않기") { i in
+                guard i == 0 else { return }
+                self.lan?.sendTaskResult(to: id, taskId: taskId, text: reply) { ok, why in
+                    self.chat.append(role: ok ? .system : .error, ok ? "\(name)님께 결과를 보냈어! 📮" : why)
+                }
+            }
+            _ = error
+        }
+    }
+
+    // outgoing
+
+    private func lanPeer(_ sender: NSMenuItem) -> Lan.Peer? {
+        guard let id = sender.representedObject as? String else { return nil }
+        if let p = lan?.find(id) { return p }
+        pet.say("그 친구 디노가 지금 안 보여. 같은 와이파이인지 봐 줘!", duration: 4, speak: false)
+        return nil
+    }
+
+    private func askText(_ title: String, _ info: String, _ initial: String = "", multiline: Bool = false) -> String? {
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = title
+        a.informativeText = info
+        let v: NSView, read: () -> String
+        if multiline {
+            let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 320, height: 140))
+            let tv = NSTextView(frame: scroll.bounds)
+            tv.string = initial
+            tv.isRichText = false
+            tv.font = .systemFont(ofSize: 13)
+            scroll.documentView = tv
+            scroll.hasVerticalScroller = true
+            scroll.borderType = .bezelBorder
+            v = scroll; read = { tv.string }
+        } else {
+            let f = NSTextField(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+            f.stringValue = initial
+            v = f; read = { f.stringValue }
+        }
+        a.accessoryView = v
+        a.addButton(withTitle: "보내기")
+        a.addButton(withTitle: "취소")
+        a.window.initialFirstResponder = v is NSScrollView ? (v as! NSScrollView).documentView : v
+        guard a.runModal() == .alertFirstButtonReturn else { return nil }
+        let t = read().trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.isEmpty ? nil : t
+    }
+
+    private func lanPair(_ p: Lan.Peer) {
+        if !chat.isOpen { openChat() }
+        dinoSays("\(p.name)님 디노한테 친구 하자고 해 볼게!")
+        lan?.pair(p, showCode: { [weak self] code in
+            self?.chat.append(role: .system, "🤝 확인 코드: \(code) — \(p.name)님 화면의 코드와 같은지 봐 줘. 상대가 수락하면 친구가 돼.")
+        }) { [weak self] ok, why in
+            if ok { self?.pet.celebrate(); self?.dinoSays("이제 \(p.name)님 디노랑 친구야! 🤝") } else { self?.dinoSays(why) }
+        }
+    }
+
+    private func lanMessage(_ p: Lan.Peer, initial: String = "") {
+        guard let t = askText("💬 \(p.name)님 디노한테 전할 말", "상대 화면의 말풍선과 대화창에 보여요.", initial) else { return }
+        lan?.sendChat(p, t) { [weak self] ok, why in
+            self?.chat.append(role: ok ? .system : .error, ok ? "💬 \(p.name)님께 전했어: \(t)" : why)
+        }
+    }
+
+    private func lanFile(_ p: Lan.Peer) {
+        NSApp.activate(ignoringOtherApps: true)
+        let panel = NSOpenPanel()
+        panel.message = "\(p.name)님 디노한테 보낼 파일 (50MB까지, 상대가 받기를 눌러야 가요)"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        if !chat.isOpen { openChat() }
+        chat.append(role: .system, "📎 '\(url.lastPathComponent)'를 \(p.name)님께 보내는 중… (상대가 받기를 눌러야 해)")
+        lan?.sendFile(p, url) { [weak self] ok, why in
+            self?.chat.append(role: ok ? .system : .error, ok ? "📎 \(p.name)님이 '\(url.lastPathComponent)'를 받았어!" : why)
+        }
+    }
+
+    private func lanTask(_ p: Lan.Peer, initial: String = "") {
+        guard let t = askText("🙏 \(p.name)님 디노한테 부탁하기",
+                              "부탁할 일과 자료를 함께 적어 줘 (예: 아래 글을 세 줄로 요약해 줘). 상대가 수락하면 상대 AI가 처리하고, 상대가 확인한 뒤 결과를 보내 줘요.",
+                              initial, multiline: true) else { return }
+        let id = UUID().uuidString.prefix(8).description
+        lan?.sendTask(p, id: id, text: t) { [weak self] ok, why in
+            self?.chat.append(role: ok ? .system : .error, ok ? "🙏 \(p.name)님이 부탁을 받아 줬어. 결과가 오면 알려 줄게!" : why)
+        }
+    }
+
+    @objc func menuLanPair(_ s: NSMenuItem) { if let p = lanPeer(s) { lanPair(p) } }
+    @objc func menuLanMessage(_ s: NSMenuItem) { if let p = lanPeer(s) { lanMessage(p) } }
+    @objc func menuLanFile(_ s: NSMenuItem) { if let p = lanPeer(s) { lanFile(p) } }
+    @objc func menuLanTask(_ s: NSMenuItem) { if let p = lanPeer(s) { lanTask(p) } }
+    @objc func menuLanUnpair(_ s: NSMenuItem) {
+        guard let id = s.representedObject as? String else { return }
+        let name = friendName(id, "친구")
+        lan?.unpair(id)
+        pet.say("\(name)님 디노랑 짝을 풀었어.", duration: 3, speak: false)
+    }
+    @objc func menuLanShareLook() { store.state.lanShareLook.toggle(); if store.state.lanShareLook { lan?.lookChanged() } }
+    @objc func menuLanVisits() { store.state.lanVisits.toggle() }
+    @objc func menuLanName() {
+        guard let n = askText("👥 동료에게 보일 내 이름", "근처 친구 목록에 이 이름으로 보여요 (예: 김OO / 디자인팀).", lanDisplayName) else { return }
+        store.state.lanName = String(n.prefix(30))
+        lan?.lookChanged()
+    }
+    @objc func menuLanHelp() {
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = "근처 친구 디노가 안 보이면?"
+        a.informativeText = """
+        • 두 컴퓨터가 같은 와이파이(같은 네트워크)에 있는지 확인해 줘. 다른 층·게스트 와이파이면 안 보일 수 있어.
+        • 회사 와이파이가 기기끼리 연결을 막아 둘 수도 있어(클라이언트 격리). 그럴 땐 IT 담당자에게 물어봐 줘.
+        • 상대도 '근처 친구 디노'를 켜 둬야 해.
+        • 맥: 처음 켤 때 '로컬 네트워크' 허용을 물어보면 허용해 줘 (시스템 설정 → 개인정보 보호 및 보안 → 로컬 네트워크).
+        • Windows: 방화벽 허용 창이 뜨면 '개인 네트워크'를 허용해 줘.
+        """
+        a.runModal()
+    }
+
+    @objc func menuLanToggle() {
+        guard let lan else { return }
+        if store.state.lanEnabled {
+            lan.stop()
+            store.state.lanEnabled = false
+            pet.say("근처 친구 디노를 껐어.", duration: 3, speak: false)
+            return
+        }
+        if store.state.kidMode && !parentGate("근처 친구 디노를 켜면 같은 네트워크의 다른 DinoPet과 메시지·파일을 주고받을 수 있어요.") { return }
+        if !store.state.lanNoticeShown {
+            NSApp.activate(ignoringOtherApps: true)
+            let a = NSAlert()
+            a.messageText = "👥 근처 친구 디노 켜기"
+            a.informativeText = """
+            같은 와이파이(같은 네트워크)에 있는 동료의 DinoPet과 메시지·파일·작업 부탁을 주고받아요. 인터넷이나 다른 서버는 쓰지 않아요.
+            처음엔 서로 '친구 하기'를 하고 두 화면의 확인 코드가 같은지 봐야 해요. 이후 대화는 암호화돼요.
+            받은 요청은 항상 내가 [수락]해야 실행되고, 내 컴퓨터를 원격으로 조작하는 기능은 없어요.
+
+            ⚠️ 회사 보안 정책을 먼저 확인해 주세요. 맥이 '로컬 네트워크' 허용을 물어보면 허용해 주세요.
+            """
+            a.addButton(withTitle: "켜기")
+            a.addButton(withTitle: "취소")
+            guard a.runModal() == .alertFirstButtonReturn else { return }
+            store.state.lanNoticeShown = true
+        }
+        if store.state.lanName == nil {
+            guard let n = askText("👥 동료에게 보일 내 이름", "근처 친구 목록에 이 이름으로 보여요 (예: 김OO / 디자인팀).", store.state.friendName ?? "") else { return }
+            store.state.lanName = String(n.prefix(30))
+        }
+        if let err = lan.start() { pet.say(err, duration: 5, speak: false); return }
+        store.state.lanEnabled = true
+        pet.say("근처 친구 디노를 찾는 중… 👀", duration: 3, speak: false)
+    }
+
+    private func lanMenu() -> NSMenuItem {
+        let root = NSMenuItem(title: "👥 근처 친구 디노", action: nil, keyEquivalent: "")
+        let m = NSMenu()
+        let s = store.state
+        let visible = lan?.peers ?? []
+        m.addItem(item(s.lanEnabled ? "✅ 켜짐 · \(visible.count)명 보여 — 끄기" : "켜기 (같은 와이파이에서만)…", #selector(menuLanToggle)))
+        m.addItem(item("내 표시 이름: \(lanDisplayName)…", #selector(menuLanName)))
+        let share = item("내 외형 공유하기 (친구에게만)", #selector(menuLanShareLook)); share.state = s.lanShareLook ? .on : .off
+        m.addItem(share)
+        let visits = item("친구 디노 놀러 오기", #selector(menuLanVisits)); visits.state = s.lanVisits ? .on : .off
+        m.addItem(visits)
+        if s.lanEnabled {
+            m.addItem(.separator())
+            if visible.isEmpty {
+                let none = NSMenuItem(title: "아직 아무도 안 보여", action: nil, keyEquivalent: ""); none.isEnabled = false
+                m.addItem(none)
+            }
+            for p in visible {
+                let paired = lan?.isTrusted(p.id) == true
+                let it = NSMenuItem(title: "\(paired ? "" : "· ")\(p.name) (\(p.dino))", action: nil, keyEquivalent: "")
+                if paired { it.image = friendIcon(p.id) }
+                let sub = NSMenu()
+                func add(_ t: String, _ sel: Selector) { let x = item(t, sel); x.representedObject = p.id; sub.addItem(x) }
+                if paired {
+                    add("💬 메시지 보내기…", #selector(menuLanMessage(_:)))
+                    add("📎 파일 보내기…", #selector(menuLanFile(_:)))
+                    add("🙏 작업 부탁하기…", #selector(menuLanTask(_:)))
+                    sub.addItem(.separator())
+                    add("짝 해제", #selector(menuLanUnpair(_:)))
+                } else {
+                    add("🤝 친구 하기", #selector(menuLanPair(_:)))
+                }
+                it.submenu = sub
+                m.addItem(it)
+            }
+            let away = s.lanPeers.filter { r in !visible.contains { $0.id == r.id } }
+            if !away.isEmpty {
+                m.addItem(.separator())
+                for r in away {
+                    let it = NSMenuItem(title: "\(r.name) (지금 안 보임)", action: nil, keyEquivalent: "")
+                    it.image = friendIcon(r.id)
+                    let sub = NSMenu()
+                    let x = item("짝 해제", #selector(menuLanUnpair(_:))); x.representedObject = r.id; sub.addItem(x)
+                    it.submenu = sub
+                    m.addItem(it)
+                }
+            }
+            m.addItem(item("안 보이면?", #selector(menuLanHelp)))
+        }
+        root.submenu = m
+        return root
+    }
+
+    /// "김OO 님 디노 찾아 줘", "김OO 디노한테 부탁해 줘" … Returns true when handled here.
+    private func lanCommand(_ text: String) -> Bool {
+        guard let lan, text.contains("디노") else { return false }
+        let squeezed = text.replacingOccurrences(of: " ", with: "")
+        let hit = lan.peers.first { p in
+            let n = p.name.replacingOccurrences(of: " ", with: "")
+            return n.count >= 2 && (squeezed.contains(n) || n.split(separator: "/").first.map { $0.count >= 2 && squeezed.contains($0) } == true)
+        }
+        guard let p = hit else {
+            if text.contains("찾아") && (text.contains("님") || text.contains("동료")) {
+                dinoSays("지금 근처에서 그 친구 디노가 안 보여. 같은 와이파이인지 확인해 줘. 회사 와이파이가 기기끼리 연결을 막아 둘 수도 있어!")
+                return true
+            }
+            return false
+        }
+        if !lan.isTrusted(p.id) {
+            dinoSays("\(p.name)님 디노 찾았어! 아직 친구가 아니라서 먼저 친구 하기를 해야 해.")
+            lanCard("\(p.name)님 디노한테 친구 하자고 할까?", "친구 하기", "취소") { [weak self] i in if i == 0 { self?.lanPair(p) } }
+            return true
+        }
+        if text.contains("부탁") { dinoSays("\(p.name)님 디노한테 부탁할 내용을 적어 줘!"); lanTask(p); return true }
+        if text.contains("파일") { lanFile(p); return true }
+        if text.contains("전해") || text.contains("메시지") || text.contains("말해") { lanMessage(p); return true }
+        dinoSays("\(p.name)님 디노 찾았어! 뭘 할까?")
+        lanCard("\(p.name)님 디노한테…", "💬 메시지", "🙏 작업 부탁", "📎 파일") { [weak self] i in
+            switch i { case 0: self?.lanMessage(p); case 1: self?.lanTask(p); default: self?.lanFile(p) }
+        }
+        return true
+    }
+
     // MARK: Updates (GitHub Releases)
 
     /// Not while the dino is working, waiting to run something, or asking for permission.
@@ -994,6 +1434,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case (.preview, 0):
             guard let look = Look.preview else { return }
             store.state.customLook = look
+            lan?.lookChanged()
             Look.preview = nil
             statusItem.button?.image = statusBarImage()
             statusItem.button?.image?.size = NSSize(width: 20, height: 20)
@@ -1049,6 +1490,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func menuDinoLook() {
         store.state.customLook = nil
+        defer { lan?.lookChanged() }
         Look.preview = nil
         Look.refresh()
         statusItem.button?.image = statusBarImage()
@@ -1057,7 +1499,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         pet.say("다시 공룡이 됐어! 크앙! 🦖", duration: 3)
     }
 
-    @objc func menuDecor() { store.state.showDecor.toggle(); pet.view.needsDisplay = true }
+    @objc func menuDecor() { store.state.showDecor.toggle(); pet.view.needsDisplay = true; lan?.lookChanged() }
 
     // MARK: Menus
 
@@ -1158,6 +1600,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         m.addItem(.separator())
         let mode = item(s.kidMode ? "🖥️ 컴퓨터 조작 켜기 (보호자 확인)…" : "✅ 컴퓨터 조작 켜짐 — 끄기", #selector(menuMode))
         m.addItem(mode)
+        m.addItem(lanMenu())
         m.addItem(item("🔌 AI 연결하기", #selector(menuConnectAI)))
         m.addItem(item("업데이트 확인 (v\(Updater.current))", #selector(menuCheckUpdate)))
         m.addItem(item("이름 바꾸기…", #selector(menuRename)))

@@ -72,6 +72,8 @@ public sealed class App : ApplicationContext
         {
             if (connectCard) { connectCard = false; ConnectChoice(i); }
             else if (designCard != DesignCard.None) { var c = designCard; designCard = DesignCard.None; DesignChoice(c, i); }
+            else if (lanCardHandler is { } h) { lanCardHandler = null; h(i); }
+            ShowNextLanCard();
         };
         connectPoll.Tick += (_, _) => PollAI();
         chat.OnImage = png => StartDesign(null, png);
@@ -94,6 +96,7 @@ public sealed class App : ApplicationContext
 
         if (store.State.Hatched) WelcomeBack();
         Updater.Cleanup();
+        SetUpLan();
         PetForm.After(30_000, () => CheckForUpdate(false));
         updateTimer.Tick += (_, _) => CheckForUpdate(false);
         updateTimer.Start();
@@ -178,6 +181,7 @@ public sealed class App : ApplicationContext
     {
         chat.RefreshHeader();
         if (stage == null) return;
+        lan?.LookChanged();
         pet.Celebrate();
         pet.Jump(220);
         string extra = stage.Level == 1 ? "목도리가 생겼어!" : stage.Level == 2 ? "날개가 돋았어!" : "왕관을 받았어!";
@@ -260,6 +264,7 @@ public sealed class App : ApplicationContext
             var hit = picks.FirstOrDefault(x => text.Contains(x.Item1));
             if (hit.Item2 != null) { SetPreset(hit.Item2); return; }
         }
+        if (store.State.LanEnabled && LanCommand(text)) return;   // "김OO 님 디노 찾아 줘" (no AI needed)
         if (aiStatus != AIStatus.Ok) { EnsureAI(true, () => Send(text)); return; }   // hold the message until the AI is connected
         lastSent = text;
         recentLines.Add("친구: " + Trunc(text, 200));
@@ -374,6 +379,319 @@ public sealed class App : ApplicationContext
         brain.Respond(id, allow, input);
         pet.Emote = Emote.Think;
         chat.Append(ChatForm.Role.System, allow ? $"✅ 허용함: {ActionQueue.Friendly(tool)}" + (always ? " (이 대화 동안 항상)" : "") : $"❌ 거부함: {ActionQueue.Friendly(tool)}");
+    }
+
+    // MARK: Nearby friend dinos (same LAN)
+
+    Lan lan;
+    sealed record LanCardItem(string Text, string B0, string B1, string B2, string Details, Action<int> Handle);
+    readonly List<LanCardItem> lanCards = new();
+    Action<int> lanCardHandler;
+
+    void SetUpLan()
+    {
+        lan = new Lan(store.Dir, Ui)
+        {
+            DisplayName = () => LanDisplayName,
+            DinoName = () => store.State.Name,
+            MyLook = () => store.State.LanShareLook
+                ? new SharedLook { Look = store.State.CustomLook, Stage = Companion.Current.Level, Decor = store.State.ShowDecor, Dino = store.State.Name, Name = LanDisplayName }
+                : null,
+            OnIncoming = LanIncoming,
+        };
+        if (store.State.LanEnabled && lan.Start() is string err)
+        {
+            store.Update(s => s.LanEnabled = false);
+            PetForm.After(3000, () => pet.Say(err, 5, speak: false));
+        }
+    }
+
+    string LanDisplayName => store.State.LanName ?? store.State.FriendName ?? "친구";
+
+    SharedLook LookOf(string id) =>
+        store.State.LanLooks != null && store.State.LanLooks.TryGetValue(id, out var l) && l != null ? l : new SharedLook { Decor = false };
+
+    string FriendName(string id, string fallback) => store.State.LanPeers?.FirstOrDefault(p => p.Id == id)?.Name ?? fallback;
+
+    /// Friend requests wait in line so they never cover another card.
+    void LanCard(string text, string b0, string b1, string b2, string details, Action<int> handle)
+    {
+        lanCards.Add(new LanCardItem(text, b0, b1, b2, details, handle));
+        if (!chat.IsOpen) OpenChat();
+        ShowNextLanCard();
+    }
+
+    void ShowNextLanCard()
+    {
+        if (chat.CardVisible || connectCard || designCard != DesignCard.None || lanCardHandler != null || lanCards.Count == 0) return;
+        var c = lanCards[0];
+        lanCards.RemoveAt(0);
+        lanCardHandler = c.Handle;
+        chat.ShowCard(c.Text, c.B0, c.B1, c.B2, c.Details);
+    }
+
+    void LanIncoming(Lan.Incoming e)
+    {
+        switch (e)
+        {
+            case Lan.PairRequest r:
+                pet.Emote = Emote.Bang;
+                DinoSays($"{r.F.Name}님 디노가 친구 하재!");
+                LanCard($"🤝 {r.F.Name}님 디노가 친구 하재요. 두 화면의 확인 코드가 같은지 봐 줘: {r.Code}", "수락", "거절", null, null, i => r.Answer(i == 0));
+                break;
+            case Lan.Paired p:
+                pet.Celebrate();
+                DinoSays($"이제 {p.F.Name}님 디노랑 친구야! 🤝");
+                break;
+            case Lan.Chat c:
+            {
+                string name = FriendName(c.F.Id, c.F.Name);
+                using (var icon = LookOf(c.F.Id).Image(1)) chat.AppendFriend(icon, name, c.Text);
+                FriendArrives(c.F.Id, name, c.Text);
+                break;
+            }
+            case Lan.FileOffer f:
+                LanCard($"📎 {FriendName(f.F.Id, f.F.Name)}님 디노가 '{f.Name}'({f.Size / 1048576.0:0.0}MB)을 보내려 해. 받을까? (다운로드\\DinoPet 폴더에 저장돼)",
+                    "받기", "거절", null, null, i => f.Answer(i == 0));
+                break;
+            case Lan.FileSaved fs:
+                chat.Append(ChatForm.Role.System, $"📥 {FriendName(fs.F.Id, fs.F.Name)}님 디노가 보낸 '{Path.GetFileName(fs.Path)}'를 다운로드\\DinoPet 폴더에 넣어 뒀어.");
+                pet.Say("파일 받았어! 📥", 3, speak: false);
+                break;
+            case Lan.TaskReq t:
+            {
+                string name = FriendName(t.F.Id, t.F.Name);
+                if (aiStatus != AIStatus.Ok)
+                {
+                    t.Answer(false);
+                    chat.Append(ChatForm.Role.System, $"{name}님 디노가 일을 부탁했는데, 내 AI가 연결돼 있지 않아서 못 받았어.");
+                    break;
+                }
+                string preview = t.Text.Length > 140 ? t.Text[..140] + "…" : t.Text;
+                LanCard($"🙏 {name}님 디노가 부탁했어: “{preview}”\n수락하면 내 AI 사용량이 조금 들어. 결과는 보내기 전에 보여 줄게.", "수락", "거절", null,
+                    t.Text.Length > 2000 ? t.Text[..2000] : t.Text, i =>
+                    {
+                        t.Answer(i == 0);
+                        if (i == 0) RunFriendTask(t.F.Id, name, t.Id, t.Text);
+                    });
+                break;
+            }
+            case Lan.TaskResult tr:
+            {
+                string name = FriendName(tr.F.Id, tr.F.Name);
+                using (var icon = LookOf(tr.F.Id).Image(1)) chat.AppendFriend(icon, name, "🙏 부탁한 결과야:\n" + tr.Text);
+                FriendArrives(tr.F.Id, name, "부탁한 거 다 했어!");
+                break;
+            }
+            case Lan.KeyChanged k:
+                chat.Append(ChatForm.Role.Error, $"{k.Name}님 디노의 열쇠가 바뀌었어. 다른 기기일 수도 있어서 연결하지 않았어. 짝을 해제하고 다시 '친구 하기'를 해 줘.");
+                break;
+        }
+    }
+
+    /// Their dino walks over and says it (or, with visits off, my dino passes it on).
+    void FriendArrives(string id, string name, string text)
+    {
+        if (store.State.LanVisits) Visitor.Show(LookOf(id), name, text, pet.SpriteRect);
+        else if (!chat.IsOpen) pet.Say($"{name}님 디노: {(text.Length > 100 ? text[..100] : text)}", 6, speak: false);
+    }
+
+    /// Work a friend asked for: my AI, no tools, their material is treated as data. I see the result before it goes back.
+    void RunFriendTask(string id, string name, string taskId, string text)
+    {
+        chat.SetStatus($"{name}님 부탁 처리하는 중");
+        pet.Emote = Emote.Think;
+        var content = new JsonArray { new JsonObject { ["type"] = "text", ["text"] = $"<부탁>\n{text}\n</부탁>" } };
+        OneShot.Run(Lan.TaskPrompt(name), content, Ui, (reply, _) =>
+        {
+            chat.SetStatus(null);
+            pet.Emote = Emote.None;
+            if (string.IsNullOrWhiteSpace(reply)) { chat.Append(ChatForm.Role.Error, $"{name}님 부탁을 처리하지 못했어."); return; }
+            chat.Append(ChatForm.Role.System, $"🙏 {name}님 부탁 결과 (아직 안 보냈어):\n{reply}");
+            LanCard($"이 결과를 {name}님 디노한테 보낼까?", "보내기", "보내지 않기", null, null, i =>
+            {
+                if (i != 0) return;
+                lan.SendTaskResult(id, taskId, reply, (ok, why) =>
+                    chat.Append(ok ? ChatForm.Role.System : ChatForm.Role.Error, ok ? $"{name}님께 결과를 보냈어! 📮" : why));
+            });
+        });
+    }
+
+    // outgoing
+
+    Lan.Peer LanPeer(string id)
+    {
+        if (lan?.Find(id) is Lan.Peer p) return p;
+        pet.Say("그 친구 디노가 지금 안 보여. 같은 와이파이인지 봐 줘!", 4, speak: false);
+        return null;
+    }
+
+    void LanPair(Lan.Peer p)
+    {
+        if (!chat.IsOpen) OpenChat();
+        DinoSays($"{p.Name}님 디노한테 친구 하자고 해 볼게!");
+        lan.Pair(p, code => chat.Append(ChatForm.Role.System, $"🤝 확인 코드: {code} — {p.Name}님 화면의 코드와 같은지 봐 줘. 상대가 수락하면 친구가 돼."),
+            (ok, why) => { if (ok) { pet.Celebrate(); DinoSays($"이제 {p.Name}님 디노랑 친구야! 🤝"); } else DinoSays(why); });
+    }
+
+    void LanMessage(Lan.Peer p)
+    {
+        string t = Prompt.Ask($"💬 {p.Name}님 디노한테 전할 말", "상대 화면의 말풍선과 대화창에 보여요.", "")?.Trim();
+        if (string.IsNullOrEmpty(t)) return;
+        lan.SendChat(p, t, (ok, why) => chat.Append(ok ? ChatForm.Role.System : ChatForm.Role.Error, ok ? $"💬 {p.Name}님께 전했어: {t}" : why));
+    }
+
+    void LanFile(Lan.Peer p)
+    {
+        using var dlg = new OpenFileDialog { Title = $"{p.Name}님 디노한테 보낼 파일 (50MB까지, 상대가 받기를 눌러야 가요)" };
+        if (dlg.ShowDialog() != DialogResult.OK) return;
+        string path = dlg.FileName, file = Path.GetFileName(path);
+        if (!chat.IsOpen) OpenChat();
+        chat.Append(ChatForm.Role.System, $"📎 '{file}'를 {p.Name}님께 보내는 중… (상대가 받기를 눌러야 해)");
+        lan.SendFile(p, path, (ok, why) => chat.Append(ok ? ChatForm.Role.System : ChatForm.Role.Error, ok ? $"📎 {p.Name}님이 '{file}'를 받았어!" : why));
+    }
+
+    void LanTask(Lan.Peer p)
+    {
+        string t = Prompt.AskLong($"🙏 {p.Name}님 디노한테 부탁하기",
+            "부탁할 일과 자료를 함께 적어 줘 (예: 아래 글을 세 줄로 요약해 줘). 상대가 수락하면 상대 AI가 처리하고, 상대가 확인한 뒤 결과를 보내 줘요.", "")?.Trim();
+        if (string.IsNullOrEmpty(t)) return;
+        string id = Guid.NewGuid().ToString("N")[..8];
+        lan.SendTask(p, id, t, (ok, why) => chat.Append(ok ? ChatForm.Role.System : ChatForm.Role.Error, ok ? $"🙏 {p.Name}님이 부탁을 받아 줬어. 결과가 오면 알려 줄게!" : why));
+    }
+
+    void LanToggle()
+    {
+        if (store.State.LanEnabled)
+        {
+            lan.Stop();
+            store.Update(s => s.LanEnabled = false);
+            pet.Say("근처 친구 디노를 껐어.", 3, speak: false);
+            return;
+        }
+        if (store.State.KidMode && !ParentGate("근처 친구 디노를 켜면 같은 네트워크의 다른 DinoPet과 메시지·파일을 주고받을 수 있어요.")) return;
+        if (!store.State.LanNoticeShown)
+        {
+            var r = MessageBox.Show(
+                "같은 와이파이(같은 네트워크)에 있는 동료의 DinoPet과 메시지·파일·작업 부탁을 주고받아요. 인터넷이나 다른 서버는 쓰지 않아요.\n" +
+                "처음엔 서로 '친구 하기'를 하고 두 화면의 확인 코드가 같은지 봐야 해요. 이후 대화는 암호화돼요.\n" +
+                "받은 요청은 항상 내가 [수락]해야 실행되고, 내 컴퓨터를 원격으로 조작하는 기능은 없어요.\n\n" +
+                "⚠️ 회사 보안 정책을 먼저 확인해 주세요. Windows 방화벽 허용 창이 뜨면 '개인 네트워크'를 허용해 주세요.",
+                "👥 근처 친구 디노 켜기", MessageBoxButtons.OKCancel, MessageBoxIcon.Information);
+            if (r != DialogResult.OK) return;
+            store.Update(s => s.LanNoticeShown = true);
+        }
+        if (store.State.LanName == null)
+        {
+            string n = Prompt.Ask("👥 동료에게 보일 내 이름", "근처 친구 목록에 이 이름으로 보여요 (예: 김OO / 디자인팀).", store.State.FriendName ?? "")?.Trim();
+            if (string.IsNullOrEmpty(n)) return;
+            store.Update(s => s.LanName = n.Length > 30 ? n[..30] : n);
+        }
+        if (lan.Start() is string err) { pet.Say(err, 5, speak: false); return; }
+        store.Update(s => s.LanEnabled = true);
+        pet.Say("근처 친구 디노를 찾는 중… 👀", 3, speak: false);
+    }
+
+    static void LanHelp() => MessageBox.Show(
+        "• 두 컴퓨터가 같은 와이파이(같은 네트워크)에 있는지 확인해 줘. 다른 층·게스트 와이파이면 안 보일 수 있어.\n" +
+        "• 회사 와이파이가 기기끼리 연결을 막아 둘 수도 있어(클라이언트 격리). 그럴 땐 IT 담당자에게 물어봐 줘.\n" +
+        "• 상대도 '근처 친구 디노'를 켜 둬야 해.\n" +
+        "• Windows: 방화벽 허용 창이 뜨면 '개인 네트워크'를 허용해 줘.\n" +
+        "• 맥: '로컬 네트워크' 허용을 물어보면 허용해 줘.",
+        "근처 친구 디노가 안 보이면?", MessageBoxButtons.OK, MessageBoxIcon.Information);
+
+    ToolStripMenuItem LanMenu()
+    {
+        var root = new ToolStripMenuItem("👥 근처 친구 디노");
+        var s = store.State;
+        var visible = lan?.Peers ?? new List<Lan.Peer>();
+        root.DropDownItems.Add(Item(s.LanEnabled ? $"✅ 켜짐 · {visible.Count}명 보여 — 끄기" : "켜기 (같은 와이파이에서만)…", LanToggle));
+        root.DropDownItems.Add(Item($"내 표시 이름: {LanDisplayName}…", () =>
+        {
+            string n = Prompt.Ask("👥 동료에게 보일 내 이름", "근처 친구 목록에 이 이름으로 보여요 (예: 김OO / 디자인팀).", LanDisplayName)?.Trim();
+            if (string.IsNullOrEmpty(n)) return;
+            store.Update(x => x.LanName = n.Length > 30 ? n[..30] : n);
+            lan?.LookChanged();
+        }));
+        root.DropDownItems.Add(Item("내 외형 공유하기 (친구에게만)", () => { store.Update(x => x.LanShareLook = !x.LanShareLook); if (store.State.LanShareLook) lan?.LookChanged(); }, s.LanShareLook));
+        root.DropDownItems.Add(Item("친구 디노 놀러 오기", () => store.Update(x => x.LanVisits = !x.LanVisits), s.LanVisits));
+        if (s.LanEnabled)
+        {
+            root.DropDownItems.Add(new ToolStripSeparator());
+            if (visible.Count == 0) root.DropDownItems.Add(new ToolStripMenuItem("아직 아무도 안 보여") { Enabled = false });
+            foreach (var p in visible)
+            {
+                bool paired = lan.IsTrusted(p.Id);
+                var it = new ToolStripMenuItem($"{(paired ? "" : "· ")}{p.Name} ({p.Dino})");
+                if (paired) it.Image = LookOf(p.Id).Image(1);
+                string id = p.Id;
+                if (paired)
+                {
+                    it.DropDownItems.Add(Item("💬 메시지 보내기…", () => { if (LanPeer(id) is { } x) LanMessage(x); }));
+                    it.DropDownItems.Add(Item("📎 파일 보내기…", () => { if (LanPeer(id) is { } x) LanFile(x); }));
+                    it.DropDownItems.Add(Item("🙏 작업 부탁하기…", () => { if (LanPeer(id) is { } x) LanTask(x); }));
+                    it.DropDownItems.Add(new ToolStripSeparator());
+                    it.DropDownItems.Add(Item("짝 해제", () => LanUnpair(id)));
+                }
+                else it.DropDownItems.Add(Item("🤝 친구 하기", () => { if (LanPeer(id) is { } x) LanPair(x); }));
+                root.DropDownItems.Add(it);
+            }
+            var away = (s.LanPeers ?? new()).Where(r => visible.All(v => v.Id != r.Id)).ToList();
+            if (away.Count > 0) root.DropDownItems.Add(new ToolStripSeparator());
+            foreach (var r in away)
+            {
+                var it = new ToolStripMenuItem($"{r.Name} (지금 안 보임)") { Image = LookOf(r.Id).Image(1) };
+                string id = r.Id;
+                it.DropDownItems.Add(Item("짝 해제", () => LanUnpair(id)));
+                root.DropDownItems.Add(it);
+            }
+            root.DropDownItems.Add(Item("안 보이면?", LanHelp));
+        }
+        return root;
+    }
+
+    void LanUnpair(string id)
+    {
+        string name = FriendName(id, "친구");
+        lan?.Unpair(id);
+        pet.Say($"{name}님 디노랑 짝을 풀었어.", 3, speak: false);
+    }
+
+    /// "김OO 님 디노 찾아 줘", "김OO 디노한테 부탁해 줘" … Returns true when handled here.
+    bool LanCommand(string text)
+    {
+        if (lan == null || !text.Contains("디노")) return false;
+        string squeezed = text.Replace(" ", "");
+        var p = lan.Peers.FirstOrDefault(x =>
+        {
+            string n = x.Name.Replace(" ", "");
+            string first = n.Split('/')[0];
+            return n.Length >= 2 && (squeezed.Contains(n) || (first.Length >= 2 && squeezed.Contains(first)));
+        });
+        if (p == null)
+        {
+            if (text.Contains("찾아") && (text.Contains("님") || text.Contains("동료")))
+            {
+                DinoSays("지금 근처에서 그 친구 디노가 안 보여. 같은 와이파이인지 확인해 줘. 회사 와이파이가 기기끼리 연결을 막아 둘 수도 있어!");
+                return true;
+            }
+            return false;
+        }
+        if (!lan.IsTrusted(p.Id))
+        {
+            DinoSays($"{p.Name}님 디노 찾았어! 아직 친구가 아니라서 먼저 친구 하기를 해야 해.");
+            LanCard($"{p.Name}님 디노한테 친구 하자고 할까?", "친구 하기", "취소", null, null, i => { if (i == 0) LanPair(p); });
+            return true;
+        }
+        if (text.Contains("부탁")) { DinoSays($"{p.Name}님 디노한테 부탁할 내용을 적어 줘!"); LanTask(p); return true; }
+        if (text.Contains("파일")) { LanFile(p); return true; }
+        if (text.Contains("전해") || text.Contains("메시지") || text.Contains("말해")) { LanMessage(p); return true; }
+        DinoSays($"{p.Name}님 디노 찾았어! 뭘 할까?");
+        LanCard($"{p.Name}님 디노한테…", "💬 메시지", "🙏 작업 부탁", "📎 파일", null, i =>
+        {
+            if (i == 0) LanMessage(p); else if (i == 1) LanTask(p); else LanFile(p);
+        });
+        return true;
     }
 
     // MARK: Updates (GitHub Releases)
@@ -802,6 +1120,7 @@ public sealed class App : ApplicationContext
             case (DesignCard.Preview, 0):
                 if (Look.Preview is not CustomLook look) return;
                 store.Update(s => s.CustomLook = look);
+                lan?.LookChanged();
                 Look.Preview = null;
                 tray.Icon = Sprite.DinoIcon(32);
                 pet.Celebrate();
@@ -865,6 +1184,7 @@ public sealed class App : ApplicationContext
         store.Update(s => s.CustomLook = null);
         Look.Preview = null;
         Look.Refresh();
+        lan?.LookChanged();
         tray.Icon = Sprite.DinoIcon(32);
         pet.Say("다시 공룡이 됐어! 크앙! 🦖", 3);
     }
@@ -941,10 +1261,11 @@ public sealed class App : ApplicationContext
         m.Items.Add(persona);
         m.Items.Add(Item("🎨 외형 바꾸기…", DesignFromMenu));
         if (s.CustomLook != null) m.Items.Add(Item("🦖 공룡으로 되돌리기", BackToDino));
-        m.Items.Add(Item("성장 장식 보이기 (목도리·날개·왕관)", () => store.Update(x => x.ShowDecor = !x.ShowDecor), s.ShowDecor));
+        m.Items.Add(Item("성장 장식 보이기 (목도리·날개·왕관)", () => { store.Update(x => x.ShowDecor = !x.ShowDecor); lan?.LookChanged(); }, s.ShowDecor));
         m.Items.Add(Item("그리기 전에 사용량 안내", () => store.Update(x => x.DesignAsk = !x.DesignAsk), s.DesignAsk));
         m.Items.Add(new ToolStripSeparator());
         m.Items.Add(Item(s.KidMode ? "🖥️ 컴퓨터 조작 켜기 (보호자 확인)…" : "✅ 컴퓨터 조작 켜짐 — 끄기", ToggleMode));
+        m.Items.Add(LanMenu());
         m.Items.Add(Item("🔌 AI 연결하기", ConnectFromMenu));
         m.Items.Add(Item($"업데이트 확인 (v{Updater.Current})", () => CheckForUpdate(true)));
         m.Items.Add(Item("이름 바꾸기…", Rename));
@@ -1029,6 +1350,24 @@ static class Prompt
         var cancel = new Button { Text = "취소", DialogResult = DialogResult.Cancel, Left = 270, Top = 130, Width = 76 };
         f.Controls.AddRange(new Control[] { label, box, ok, cancel });
         f.AcceptButton = ok; f.CancelButton = cancel;
+        f.Shown += (_, _) => box.Focus();
+        return f.ShowDialog() == DialogResult.OK ? box.Text : null;
+    }
+
+    public static string AskLong(string title, string message, string value)
+    {
+        using var f = new Form
+        {
+            Text = title, FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterScreen,
+            MinimizeBox = false, MaximizeBox = false, TopMost = true, AutoScaleMode = AutoScaleMode.Dpi,
+            AutoScaleDimensions = new SizeF(96, 96), ClientSize = new Size(420, 320), Font = new Font("Malgun Gothic", 10f),
+        };
+        var label = new Label { Text = message, Left = 14, Top = 12, Width = 392, Height = 60 };
+        var box = new TextBox { Text = value, Left = 14, Top = 76, Width = 392, Height = 196, Multiline = true, ScrollBars = ScrollBars.Vertical, AcceptsReturn = true };
+        var ok = new Button { Text = "보내기", DialogResult = DialogResult.OK, Left = 246, Top = 282, Width = 76 };
+        var cancel = new Button { Text = "취소", DialogResult = DialogResult.Cancel, Left = 330, Top = 282, Width = 76 };
+        f.Controls.AddRange(new Control[] { label, box, ok, cancel });
+        f.CancelButton = cancel;
         f.Shown += (_, _) => box.Focus();
         return f.ShowDialog() == DialogResult.OK ? box.Text : null;
     }

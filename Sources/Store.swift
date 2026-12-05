@@ -25,6 +25,14 @@ struct PetState: Codable {
     var showDecor = true      // growth decorations (scarf, wings, crown)
     var designAsk = true      // ask (AI usage notice) before drawing a new look
     var learnPersonality = true   // background personality tuning calls
+    // nearby friend dinos (same LAN)
+    var lanEnabled = false
+    var lanName: String?          // name shown to coworkers
+    var lanNoticeShown = false
+    var lanPeers: [LanPeerRecord] = []          // paired dinos (pinned public keys)
+    var lanLooks: [String: SharedLook] = [:]    // their looks, by peer id (never our own customLook)
+    var lanShareLook = true
+    var lanVisits = true          // their dino visits my screen when a message arrives
     var activity = "normal"   // "calm" | "normal" | "lively"
     var personality = PersonalityState()
 
@@ -56,6 +64,13 @@ struct PetState: Codable {
         showDecor = try c.decodeIfPresent(Bool.self, forKey: .showDecor) ?? d.showDecor
         designAsk = try c.decodeIfPresent(Bool.self, forKey: .designAsk) ?? d.designAsk
         learnPersonality = try c.decodeIfPresent(Bool.self, forKey: .learnPersonality) ?? d.learnPersonality
+        lanEnabled = try c.decodeIfPresent(Bool.self, forKey: .lanEnabled) ?? d.lanEnabled
+        lanName = try c.decodeIfPresent(String.self, forKey: .lanName)
+        lanNoticeShown = try c.decodeIfPresent(Bool.self, forKey: .lanNoticeShown) ?? d.lanNoticeShown
+        lanPeers = (try? c.decodeIfPresent([LanPeerRecord].self, forKey: .lanPeers)) ?? d.lanPeers
+        lanLooks = (try? c.decodeIfPresent([String: SharedLook].self, forKey: .lanLooks)) ?? d.lanLooks
+        lanShareLook = try c.decodeIfPresent(Bool.self, forKey: .lanShareLook) ?? d.lanShareLook
+        lanVisits = try c.decodeIfPresent(Bool.self, forKey: .lanVisits) ?? d.lanVisits
         activity = try c.decodeIfPresent(String.self, forKey: .activity) ?? d.activity
         personality = (try? c.decodeIfPresent(PersonalityState.self, forKey: .personality)) ?? d.personality
     }

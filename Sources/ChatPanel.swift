@@ -61,6 +61,7 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
 
     var isOpen: Bool { panel.isVisible }
     var isEmpty: Bool { textView.string.isEmpty }
+    var cardVisible: Bool { !approval.isHidden }
 
     override init() {
         panel = KeyPanel(contentRect: NSRect(x: 0, y: 0, width: 360, height: 470),
@@ -228,6 +229,22 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
         let s = NSAttributedString(string: (textView.string.isEmpty ? "" : "\n") + prefix + text,
                                    attributes: [.foregroundColor: color, .font: font, .paragraphStyle: para])
         textView.textStorage?.append(s)
+        textView.scrollToEndOfDocument(nil)
+    }
+
+    /// "OO님 디노: …" with that friend's look as a little icon.
+    func appendFriend(icon: NSImage, name: String, _ text: String) {
+        let para = NSMutableParagraphStyle()
+        para.paragraphSpacing = 8
+        para.headIndent = 22
+        let out = NSMutableAttributedString(string: textView.string.isEmpty ? "" : "\n")
+        let att = NSTextAttachment()
+        att.image = icon
+        att.bounds = NSRect(x: 0, y: -4, width: 18, height: 18)
+        out.append(NSAttributedString(attachment: att))
+        out.append(NSAttributedString(string: "  \(name)님 디노: \(text)", attributes: [.foregroundColor: hexColor(0xFFD98A), .font: NSFont.systemFont(ofSize: 14)]))
+        out.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: out.length))
+        textView.textStorage?.append(out)
         textView.scrollToEndOfDocument(nil)
     }
 

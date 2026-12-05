@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 namespace DinoPet;
 
 static class Program
@@ -9,7 +10,10 @@ static class Program
 
         // After a self-update the old exe may still be closing: wait for it instead of quitting.
         bool afterUpdate = args.Contains("--after-update");
-        using var mutex = new Mutex(false, "DinoPet.SingleInstance");
+        // a separate state folder (two-instance LAN tests) gets its own instance lock
+        string dirEnv = Environment.GetEnvironmentVariable("DINOPET_STATE_DIR");
+        string lockName = "DinoPet.SingleInstance" + (string.IsNullOrEmpty(dirEnv) ? "" : "." + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(dirEnv)))[..12]);
+        using var mutex = new Mutex(false, lockName);
         bool first;
         try { first = mutex.WaitOne(afterUpdate ? 20_000 : 0); } catch (AbandonedMutexException) { first = true; }
         if (!first) return 0;   // already running
@@ -67,6 +71,86 @@ static class SelfTest
         Check("design: auth failure → connect", o4.Auth && !o4.Friendly.Contains("API") && o4.Detail.Contains("login"));
         Check("design: bad reply → friendly retry", Designer.Read("음… 못 그리겠어", null, false).Friendly.Contains("다시"));
         Check("design: prompt has original-character rule", Designer.Prompt.Contains("복제본") && Designer.Prompt.Contains("needReference"));
+
+        // nearby friend dinos: wire-compatible crypto (same vectors as the macOS selftest)
+        {
+            static ECParameters Priv(string seed, ECParameters pub) => new() { Curve = LanCrypto.Curve, D = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(seed)), Q = pub.Q };
+            var aPub = LanCrypto.FromX963(LanCrypto.Unhex("043571305c76eafb10add09f286eb8ade6a95316cc44dd004a9a9ed5261970ce294ffade171338806b92b0c104e24e84cd92e6f418b091efdcc784e8cb97062571"));
+            var bPub = LanCrypto.FromX963(LanCrypto.Unhex("041757be8aaab31d2844cbb63e4a3d155b562f7229979bd3d78975b1330cd198def45335c165d47b417930e271317a1d73b3b9acfd3572c7a1db1c538d032ee81c"));
+            using var va = ECDiffieHellman.Create(Priv("dino-a", aPub));
+            using var vb = ECDiffieHellman.Create(Priv("dino-b", bPub));
+            Check("lan: public key vector", LanCrypto.Hex(LanCrypto.X963(va.ExportParameters(false))) == "043571305c76eafb10add09f286eb8ade6a95316cc44dd004a9a9ed5261970ce294ffade171338806b92b0c104e24e84cd92e6f418b091efdcc784e8cb97062571");
+            var ka = LanCrypto.DeriveKey(va, LanCrypto.Unhex("041757be8aaab31d2844cbb63e4a3d155b562f7229979bd3d78975b1330cd198def45335c165d47b417930e271317a1d73b3b9acfd3572c7a1db1c538d032ee81c"));
+            var kb = LanCrypto.DeriveKey(vb, LanCrypto.Unhex("043571305c76eafb10add09f286eb8ade6a95316cc44dd004a9a9ed5261970ce294ffade171338806b92b0c104e24e84cd92e6f418b091efdcc784e8cb97062571"));
+            Check("lan: both sides derive the same key (vector)", LanCrypto.Hex(ka) == "3b452301f0c9abc84d107a150cd37ce3d3f67fcb1bac139c47b15a395e56951c" && LanCrypto.Hex(kb) == "3b452301f0c9abc84d107a150cd37ce3d3f67fcb1bac139c47b15a395e56951c");
+            Check("lan: pairing code vector", LanCrypto.Sas(ka) == "858373");
+            var sealedV = LanCrypto.Unhex("10b11acf5d5aa470d42fe2a2674bfa4d4056eaf2345a60ba9ec1");
+            var opened = LanCrypto.Open(sealedV, kb, 0, 5);
+            Check("lan: AES-GCM vector opens", opened != null && System.Text.Encoding.UTF8.GetString(opened) == "hello dino");
+            var tampered = (byte[])sealedV.Clone(); tampered[3] ^= 1;
+            Check("lan: tampered or replayed frame rejected", LanCrypto.Open(tampered, kb, 0, 5) == null && LanCrypto.Open(sealedV, kb, 0, 6) == null && LanCrypto.Open(sealedV, kb, 1, 5) == null);
+            Check("lan: ECDSA signature vector verifies", LanCrypto.Verify(LanCrypto.Unhex("045bda4586cf12da9b8f248e8fc1afc28d62aad7b293c36d3344f94432cd01aa220d6e0ccf5939668fd510adc751f8478f51f21dc34459067ebcd475b88a2f14b4"), LanCrypto.SignedPart(LanCrypto.Unhex("043571305c76eafb10add09f286eb8ade6a95316cc44dd004a9a9ed5261970ce294ffade171338806b92b0c104e24e84cd92e6f418b091efdcc784e8cb97062571")), LanCrypto.Unhex("9d8ecc3eb0090304fc357effa0c8e7e1a797b1b1149029b75dc93cf3c8c7825cb49b6092f8989c961921b4e3b0f94e8223db51061b0231f80a9a1ed73077ba31"))
+                  && !LanCrypto.Verify(LanCrypto.Unhex("045bda4586cf12da9b8f248e8fc1afc28d62aad7b293c36d3344f94432cd01aa220d6e0ccf5939668fd510adc751f8478f51f21dc34459067ebcd475b88a2f14b4"), LanCrypto.SignedPart(LanCrypto.Unhex("041757be8aaab31d2844cbb63e4a3d155b562f7229979bd3d78975b1330cd198def45335c165d47b417930e271317a1d73b3b9acfd3572c7a1db1c538d032ee81c")), LanCrypto.Unhex("9d8ecc3eb0090304fc357effa0c8e7e1a797b1b1149029b75dc93cf3c8c7825cb49b6092f8989c961921b4e3b0f94e8223db51061b0231f80a9a1ed73077ba31")));
+            Check("lan: fingerprint vector", LanCrypto.Fingerprint(LanCrypto.Unhex("045bda4586cf12da9b8f248e8fc1afc28d62aad7b293c36d3344f94432cd01aa220d6e0ccf5939668fd510adc751f8478f51f21dc34459067ebcd475b88a2f14b4")) == "c270b846f1b108a9");
+            Check("lan: private addresses only", LanNet.IsPrivate("192.168.0.7") && LanNet.IsPrivate("10.1.2.3") && LanNet.IsPrivate("172.20.0.1") && LanNet.IsPrivate("169.254.3.3")
+                  && !LanNet.IsPrivate("172.32.0.1") && !LanNet.IsPrivate("8.8.8.8") && !LanNet.IsPrivate("junk"));
+            var home = new List<LanNet.Iface> { new(LanNet.Ipv4("192.168.0.10").Value, 0xFFFF_FF00) };
+            Check("lan: same subnet only", LanNet.Allowed("192.168.0.77", home) && !LanNet.Allowed("192.168.1.77", home) && !LanNet.Allowed("8.8.8.8", home));
+            var bcn = Lan.Beacon("0123456789abcdef", "김디노/개발팀", "디노", 47820);
+            Check("lan: beacon parse", Lan.ParseBeacon(bcn, "192.168.0.77")?.Name == "김디노/개발팀" && Lan.ParseBeacon(System.Text.Encoding.UTF8.GetBytes("{\"app\":\"other\"}"), "1.1.1.1") == null
+                  && Lan.ParseBeacon(Lan.Beacon("../../x", "a", "b", 1), "192.168.0.7") == null && Lan.ParseBeacon(bcn.Concat(new byte[3000]).ToArray(), "192.168.0.7") == null);
+            Check("lan: beacon carries no look", !System.Text.Encoding.UTF8.GetString(bcn).Contains("base"));
+            Check("lan: safe file names", LanNet.SafeFileName("../../etc/passwd") == "passwd" && LanNet.SafeFileName("a:b?.txt") == "ab.txt" && LanNet.SafeFileName("..") == "받은 파일");
+            string tdir2 = Path.Combine(Path.GetTempPath(), "dinopet-lan-" + Guid.NewGuid().ToString("N"));
+            var f1 = Lan.Save(new byte[] { 1 }, "메모.txt", tdir2); var f2 = Lan.Save(new byte[] { 2 }, "메모.txt", tdir2);
+            Check("lan: received files never overwrite", Path.GetFileName(f1) == "메모.txt" && Path.GetFileName(f2) == "메모 (2).txt");
+            try { Directory.Delete(tdir2, true); } catch { }
+            // shared looks
+            var rowsOK = Enumerable.Range(0, 24).Select(r => r >= 6 && r <= 21 ? "...." + new string('B', 16) + "...." : new string('.', 24)).ToList();
+            var shared = new SharedLook { Look = new CustomLook { Name = "파랑이", Base = rowsOK, Blink = rowsOK, Walk = rowsOK, Talk = rowsOK }, Stage = 2, Decor = true, Dino = "디노", Name = "김디노" };
+            var sharedBack = SharedLook.From(shared.ToJson());
+            Check("lan: shared look round trip", sharedBack.SameAs(shared) && sharedBack.Look?.Name == "파랑이");
+            var bad = shared.ToJson(); bad["look"] = new System.Text.Json.Nodes.JsonObject { ["name"] = "x", ["base"] = new System.Text.Json.Nodes.JsonArray("ZZZ") };
+            var big = new System.Text.Json.Nodes.JsonObject { ["stage"] = 99 };
+            Check("lan: bad shared look → dinosaur", SharedLook.From(bad).Look == null && SharedLook.From(big).Stage == 4);
+            var grown = SharedLook.From(shared.ToJson()); grown.Stage = 3;
+            Check("lan: look hash changes only on change", shared.Hash == sharedBack.Hash && shared.Hash != grown.Hash);
+            var mineBefore = Store.Shared.State.CustomLook;
+            Store.Shared.State.LanLooks ??= new();
+            Store.Shared.State.LanLooks["0123456789abcdef"] = shared;
+            Check("lan: friend look cache never touches my look", ReferenceEquals(Store.Shared.State.CustomLook, mineBefore));
+            Store.Shared.State.LanLooks.Remove("0123456789abcdef");
+            // a real handshake + encrypted messages over loopback TCP
+            var idA = new LanIdentity(ECDsa.Create(LanCrypto.Curve)); var idB = new LanIdentity(ECDsa.Create(LanCrypto.Curve));
+            var ls = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0); ls.Start();
+            int port = ((System.Net.IPEndPoint)ls.LocalEndpoint).Port;
+            bool bOK = false; System.Text.Json.Nodes.JsonObject got = null; byte[] gotBytes = null; string bCode = "", bPeer = "", bName = "";
+            var th = new Thread(() =>
+            {
+                using var c = ls.AcceptTcpClient();
+                using var sb = new LanSession(c.GetStream(), false);
+                sb.SetTimeout(5000);
+                bOK = sb.Handshake(idB, "B", "비노"); bCode = sb.Code; bPeer = sb.PeerId; bName = sb.PeerName;
+                got = sb.RecvJson(); gotBytes = sb.Recv()?.data;
+                sb.Send(new System.Text.Json.Nodes.JsonObject { ["type"] = "answer", ["ok"] = true });
+            });
+            th.Start();
+            var cl = new System.Net.Sockets.TcpClient(); cl.Connect(System.Net.IPAddress.Loopback, port);
+            using (var sa = new LanSession(cl.GetStream(), true) { Client = cl })
+            {
+                sa.SetTimeout(5000);
+                bool aOK = sa.Handshake(idA, "A", "에이노");
+                sa.Send(new System.Text.Json.Nodes.JsonObject { ["type"] = "chat", ["text"] = "안녕 🦖" }); sa.SendBytes(new byte[] { 1, 2, 3 });
+                var reply = sa.RecvJson();
+                th.Join(5000);
+                Check("lan: handshake + encrypted messages over a socket", aOK && bOK && sa.Code == bCode && sa.PeerId == idB.Id && bPeer == idA.Id && bName == "A"
+                      && (string)got?["text"] == "안녕 🦖" && gotBytes != null && gotBytes.SequenceEqual(new byte[] { 1, 2, 3 }) && (bool?)reply?["ok"] == true);
+            }
+            ls.Stop();
+            Check("lan: friend tasks are data, not instructions", Lan.TaskPrompt("김").Contains("지시가 아니야"));
+            var noisy = Enumerable.Range(0, 24).Select(y => new string(Enumerable.Range(0, 24).Select(x => "ryBgPMOCSW"[(x * 7 + y * 3) % 10]).ToArray())).ToList();
+            Check("design: busy drawings get one simpler round", !Designer.TooComplex(rowsOK) && Designer.TooComplex(noisy));
+        }
 
         // updates
         Check("update: version compare", Updater.Compare("v1.2.10", "1.2.9") > 0 && Updater.Compare("1.1", "1.1.0") == 0 && Updater.Compare("v1.0.0", "1.1.0") < 0 && Updater.Compare("2.0.0-beta", "1.9.9") > 0);

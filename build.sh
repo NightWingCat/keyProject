@@ -51,6 +51,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
+  <key>NSLocalNetworkUsageDescription</key><string>같은 와이파이에 있는 동료의 DinoPet을 찾고 메시지를 주고받으려면 로컬 네트워크 권한이 필요해요.</string>
   <key>NSAppleEventsUsageDescription</key><string>공룡이 앱을 열고 조작하려면 다른 앱을 제어할 권한이 필요해요.</string>
 </dict>
 </plist>

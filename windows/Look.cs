@@ -54,6 +54,15 @@ public static class Designer
     {"name":"짧은 한국어 이름","note":"","base":[24줄],"blink":[24줄],"walk":[24줄],"talk":[24줄]}
     (note는 보통 빈 문자열. 아래 '이름 있는 캐릭터'일 때만 친구에게 하는 한마디를 넣어.)
 
+    가장 중요: 작은 도트 아이콘처럼 단순하게
+    - 기본 공룡 스프라이트 정도의 단순함이 기준이야. 자세히 그리지 마. 24칸 안에서 한눈에 알아볼 수 있는 것만 그려.
+    - 실루엣이 먼저야: 몸이 화면을 넉넉히 채우고(높이 대략 16~20칸), 1칸 굵기의 외곽선(o)으로 모양이 분명해야 해.
+    - 색은 외곽선을 포함해 4~6가지만 써. 그라데이션, 질감, 반복 무늬, 1칸짜리 잡점은 쓰지 마.
+    - 알아보게 하는 가장 큰 특징 2~3개만 남겨(예: 귀 모양, 대표 색, 꼬리). 작은 장신구, 글자, 로고, 손가락·발가락 같은 세부는 빼.
+    - 눈은 흰색(w)+검정(k) 1~2칸 점으로, 기본 공룡과 비슷한 크기와 위치로. 표정이 또렷해야 귀여워.
+    - blink/walk/talk 는 base에서 눈·다리·입만 1~2칸 바꾸는 정도로.
+    - 그림을 첨부받아도 똑같이 따라 그리지 말고, 24칸 안에서 알아볼 수 있는 핵심만 추린 버전으로 그려.
+
     규칙
     - 각 프레임은 문자열 24개, 각 문자열은 정확히 24글자. 한 글자 = 한 픽셀.
     - '.' 은 투명. 그 밖에는 아래 글자만 써:
@@ -208,6 +217,25 @@ public static class Designer
         }, tools: new[] { "WebSearch", "WebFetch" });
     }
 
+    /// Too busy for a 24×24 icon? (more than 8 colours, or many lone single pixels)
+    public static bool TooComplex(IList<string> rows)
+    {
+        var g = new Grid(rows.ToArray(), Sprites.Size);
+        var colors = new HashSet<char>();
+        int lone = 0;
+        for (int y = 0; y < g.H; y++)
+            for (int x = 0; x < g.W; x++)
+            {
+                char c = g[x, y];
+                if (c == '.') continue;
+                colors.Add(c);
+                if (g[x - 1, y] != c && g[x + 1, y] != c && g[x, y - 1] != c && g[x, y + 1] != c && c != 'o' && c != 'k') lone++;
+            }
+        return colors.Count > 8 || lone > 12;
+    }
+
+    public const string SimplerAsk = "\n방금 그림은 너무 복잡했어. 외곽선 포함 6색 이하, 1칸짜리 잡점 없이, 큰 특징 2~3개만 남겨서 더 단순하게 다시 그려 줘.";
+
     /// One-shot call to the AI without tools (works in kid mode). `done` runs on the UI thread.
     public static void Generate(string description, byte[] image, SynchronizationContext ui, Action<Outcome> done,
                                 bool referenceAllowed = false, string reference = null)
@@ -223,7 +251,17 @@ public static class Designer
         if (reference != null) ask += "\n\n참고한 생김새 (웹에서 찾은 일반 정보):\n" + reference;
         if (referenceAllowed && reference == null) ask += "\n[웹 참고 가능]";
         content.Add(new JsonObject { ["type"] = "text", ["text"] = $"이런 모습의 캐릭터를 그려 줘: {ask}\nJSON만 출력해." });
-        OneShot.Run(Prompt, content, ui, (reply, error) => done(Read(reply, error, referenceAllowed && reference == null)));
+        OneShot.Run(Prompt, content, ui, (reply, error) =>
+        {
+            var o = Read(reply, error, referenceAllowed && reference == null);
+            // one automatic "simpler, please" round when the drawing is too busy for a tiny icon
+            if (o.Kind == Kind.Look && TooComplex(o.Look.Base) && !(description ?? "").EndsWith(SimplerAsk))
+            {
+                Generate((description ?? "") + SimplerAsk, image, ui, second => done(second.Kind == Kind.Look ? second : o), false, reference);
+                return;
+            }
+            done(o);
+        });
     }
 
     /// "고양이 모습으로 바꿔 줘", "로봇으로 변신해" …

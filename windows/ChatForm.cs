@@ -347,6 +347,34 @@ public sealed class ChatForm : Form
 
     public void ClearTranscript() => log.Clear();
 
+    public bool CardVisible => approval.Visible;
+
+    /// "OO님 디노: …" with that friend's look as a little icon (falls back to text if the picture can't be embedded).
+    public void AppendFriend(Bitmap icon, string name, string text)
+    {
+        if (log.TextLength > 0) log.AppendText("\n");
+        log.SelectionStart = log.TextLength;
+        log.SelectionLength = 0;
+        try
+        {
+            using var ms = new MemoryStream();
+            icon.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+            string hex = Convert.ToHexString(ms.ToArray());
+            int goal = 270;    // twips (~18px)
+            log.SelectedRtf = $@"{{\rtf1{{\pict\pngblip\picw{icon.Width}\pich{icon.Height}\picwgoal{goal}\pichgoal{goal} {hex}}}}}";
+        }
+        catch { log.AppendText("🦖"); }
+        log.SelectionStart = log.TextLength;
+        log.SelectionColor = Color.FromArgb(0xFF, 0xD9, 0x8A);
+        log.SelectionFont = new Font(log.Font, FontStyle.Bold);
+        log.AppendText($" {name}님 디노: ");
+        log.SelectionColor = Color.White;
+        log.SelectionFont = log.Font;
+        log.AppendText(text.Trim() + "\n");
+        log.SelectionStart = log.TextLength;
+        log.ScrollToCaret();
+    }
+
     public void ShowApproval(string tool, string summary)
     {
         choiceMode = false;

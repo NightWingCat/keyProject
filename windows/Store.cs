@@ -29,6 +29,14 @@ public sealed class PetState
     public bool ShowDecor { get; set; } = true;          // growth decorations (scarf, wings, crown)
     public bool DesignAsk { get; set; } = true;          // ask (AI usage notice) before drawing a new look
     public bool LearnPersonality { get; set; } = true;   // background personality tuning calls
+    // nearby friend dinos (same LAN)
+    public bool LanEnabled { get; set; }
+    public string LanName { get; set; }                  // name shown to coworkers
+    public bool LanNoticeShown { get; set; }
+    public List<LanPeerRecord> LanPeers { get; set; } = new();            // paired dinos (pinned public keys)
+    public Dictionary<string, SharedLook> LanLooks { get; set; } = new();  // their looks, by peer id (never our own CustomLook)
+    public bool LanShareLook { get; set; } = true;
+    public bool LanVisits { get; set; } = true;          // their dino visits my screen when a message arrives
     public string Activity { get; set; } = "normal";     // "calm" | "normal" | "lively"
     public PersonalityState Personality { get; set; } = new();
 }
