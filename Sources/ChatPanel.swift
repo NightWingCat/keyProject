@@ -163,7 +163,7 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
         approvalLabel.frame = NSRect(x: 10, y: 42, width: W - 44, height: 70)
         approvalLabel.font = .systemFont(ofSize: 12)
         approvalLabel.textColor = .white
-        approvalLabel.maximumNumberOfLines = 5
+        approvalLabel.maximumNumberOfLines = 0
         approvalLabel.lineBreakMode = .byTruncatingTail
         approval.addSubview(approvalLabel)
         let allow = FlatButton("허용", target: self, action: #selector(allowTapped), accent: hexColor(0x3F8F35))
@@ -268,6 +268,7 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
         approvalLabel.stringValue = "\(ChatPanel.friendly(tool)) 해도 될까?\n자세히: \(summary)"
         alwaysButton.setTitleText("이 대화에서 항상 허용")
         approval.isHidden = false
+        layoutCard()
     }
 
     func hideApproval() { approval.isHidden = true; choiceMode = false }
@@ -279,15 +280,43 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
         approvalLabel.stringValue = text
         allowButton.setTitleText("적용"); denyButton.setTitleText("취소"); alwaysButton.setTitleText("다시 그려 줘")
         approval.isHidden = false
+        layoutCard()
     }
 
     /// AI connection card: [primary] [나중에] [다시 확인]. `details` (commands, error text) only as a tooltip.
     func showConnect(_ text: String, primary: String, details: String?) {
         choiceMode = true
-        approvalLabel.stringValue = text + (details == nil ? "" : "\n(자세히 보기: 여기에 마우스를 올려 봐)")
+        approvalLabel.stringValue = text + (details == nil ? "" : "\nⓘ 자세히 보기: 여기에 마우스를 올려 봐")
         approvalLabel.toolTip = details
         allowButton.setTitleText(primary); denyButton.setTitleText("나중에"); alwaysButton.setTitleText("다시 확인")
         approval.isHidden = false
+        layoutCard()
+    }
+
+    /// Buttons grow with their text and wrap to new rows; the card grows upward to fit the text (max 60% of the panel).
+    private func layoutCard() {
+        let inner = approval.frame.width - 20
+        var rows: [[FlatButton]] = [[]], rowW: CGFloat = 0
+        for b in [allowButton!, denyButton!, alwaysButton!] {
+            let w = max(70, ceil(b.attributedTitle.size().width) + 24)
+            b.frame.size = NSSize(width: w, height: 28)
+            if rowW > 0 && rowW + 6 + w > inner { rows.append([]); rowW = 0 }
+            rows[rows.count - 1].append(b)
+            rowW += (rowW > 0 ? 6 : 0) + w
+        }
+        let rowsH = CGFloat(rows.count) * 34
+        var textH = ceil(approvalLabel.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: inner, height: 10_000)).height ?? 40)
+        let maxH = H * 0.6
+        textH = min(textH, maxH - rowsH - 16)
+        let cardH = textH + rowsH + 16
+        approval.frame = NSRect(x: approval.frame.minX, y: 86, width: approval.frame.width, height: cardH)
+        var y: CGFloat = 8 + CGFloat(rows.count - 1) * 34
+        for row in rows {
+            var x: CGFloat = 10
+            for b in row { b.frame.origin = NSPoint(x: x, y: y); x += b.frame.width + 6 }
+            y -= 34
+        }
+        approvalLabel.frame = NSRect(x: 10, y: rowsH + 8, width: inner, height: textH)
     }
 
     // test hooks (DINOPET_DEMO)

@@ -9,7 +9,7 @@
     <AssemblyName>DinoPet</AssemblyName>
     <RootNamespace>DinoPet</RootNamespace>
     <ApplicationIcon>DinoPet.ico</ApplicationIcon>
-    <Version>1.0.0</Version>
+    <Version>$([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)/../VERSION').Trim())</Version>
     <RollForward>Major</RollForward>
     <InvariantGlobalization>false</InvariantGlobalization>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>

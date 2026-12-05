@@ -79,18 +79,41 @@ public sealed class ChatForm : Form
         approval.BackColor = Color.FromArgb(0x4A, 0x3B, 0x1E);
         approval.Padding = new Padding(10, 6, 10, 6);
         approval.Visible = false;
-        approvalLabel.Dock = DockStyle.Fill;
+        // the text scrolls when it is taller than the space the card may take; buttons grow with their text and wrap
+        labelHost.Dock = DockStyle.Fill;
+        labelHost.AutoScroll = true;
+        labelHost.BackColor = Color.Transparent;
+        approvalLabel.AutoSize = true;
         approvalLabel.ForeColor = Color.White;
-        var approveRow = new FlowLayoutPanel { Dock = DockStyle.Bottom, Height = 36, FlowDirection = FlowDirection.LeftToRight, BackColor = Color.Transparent };
-        var allow = allowBtn = new Button(); Style(allow, "허용", Green); allow.Width = 70;
-        var always = alwaysBtn = new Button(); Style(always, "이 대화에서 항상", Chip); always.Width = 130;
-        var deny = denyBtn = new Button(); Style(deny, "거부", Red); deny.Width = 70;
+        approvalLabel.Location = new Point(0, 0);
+        labelHost.Controls.Add(approvalLabel);
+        approveRow.Dock = DockStyle.Bottom;
+        approveRow.AutoSize = true;
+        approveRow.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+        approveRow.WrapContents = true;
+        approveRow.FlowDirection = FlowDirection.LeftToRight;
+        approveRow.BackColor = Color.Transparent;
+        approveRow.Padding = new Padding(0, 4, 0, 0);
+        var allow = allowBtn = new Button(); Style(allow, "허용", Green);
+        var always = alwaysBtn = new Button(); Style(always, "이 대화에서 항상", Chip);
+        var deny = denyBtn = new Button(); Style(deny, "거부", Red);
+        foreach (var b in new[] { allow, always, deny })
+        {
+            b.AutoSize = true;
+            b.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            b.MinimumSize = new Size(Px(70), Px(30));
+            b.Padding = new Padding(Px(8), Px(2), Px(8), Px(2));
+            b.TextChanged += (_, _) => LayoutCard();
+        }
         allow.Click += (_, _) => Choose(0, () => OnApproval?.Invoke(true, false));
         always.Click += (_, _) => Choose(2, () => OnApproval?.Invoke(true, true));
         deny.Click += (_, _) => Choose(1, () => OnApproval?.Invoke(false, false));
         approveRow.Controls.AddRange(new Control[] { allow, always, deny });
-        approval.Controls.Add(approvalLabel);
+        approval.Controls.Add(labelHost);
         approval.Controls.Add(approveRow);
+        Resize += (_, _) => LayoutCard();
+        approvalLabel.TextChanged += (_, _) => LayoutCard();
+        approval.VisibleChanged += (_, _) => LayoutCard();
         Controls.Add(approval);
 
         // one-line status ("🦖 디노 작업 중… · 살펴보는 중") — tool steps never go into the transcript
@@ -190,12 +213,29 @@ public sealed class ChatForm : Form
     }
 
     readonly ToolTip cardTip = new();
+    readonly Panel labelHost = new();
+    readonly FlowLayoutPanel approveRow = new();
+
+    int Px(int v) => (int)Math.Round(v * DeviceDpi / 96.0);
+
+    /// Card height = measured text + wrapped button rows + padding, at most 60% of the window.
+    void LayoutCard()
+    {
+        if (approval == null || !approval.Visible) return;
+        int inner = Math.Max(Px(120), approval.ClientSize.Width - approval.Padding.Horizontal);
+        approvalLabel.MaximumSize = new Size(inner - SystemInformation.VerticalScrollBarWidth, 0);
+        var text = TextRenderer.MeasureText(approvalLabel.Text + " ", approvalLabel.Font,
+            new Size(inner - SystemInformation.VerticalScrollBarWidth, 0), TextFormatFlags.WordBreak);
+        int rows = approveRow.GetPreferredSize(new Size(inner, 0)).Height;
+        int want = text.Height + rows + approval.Padding.Vertical + Px(6);
+        approval.Height = Math.Min(want, (int)(ClientSize.Height * 0.6));
+    }
 
     /// AI connection card: [primary] [나중에] [다시 확인]. `details` (commands, error text) only as a tooltip.
     public void ShowConnect(string text, string primary, string details)
     {
         choiceMode = true;
-        approvalLabel.Text = text + (details == null ? "" : "\n(자세히 보기: 여기에 마우스를 올려 봐)");
+        approvalLabel.Text = text + (details == null ? "" : "\nⓘ 자세히 보기: 여기에 마우스를 올려 봐");
         cardTip.SetToolTip(approvalLabel, details ?? "");
         allowBtn.Text = primary; denyBtn.Text = "나중에"; alwaysBtn.Text = "다시 확인";
         approval.Visible = true;

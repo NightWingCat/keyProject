@@ -64,6 +64,18 @@ if cli.contains("--selftest") {
     check("plain command runs right away", !ActionQueue.needsQuiet(tool: "Bash", input: ["command": "ls ~/Desktop"]))
     check("windows sendkeys needs quiet", ActionQueue.needsQuiet(tool: "Bash", input: ["command": "powershell -c \"$w.SendKeys('a')\""]))
 
+    // updates
+    check("update: version compare", Updater.compare("v1.2.10", "1.2.9") > 0 && Updater.compare("1.1", "1.1.0") == 0 && Updater.compare("v1.0.0", "1.1.0") < 0 && Updater.compare("2.0.0-beta", "1.9.9") > 0)
+    let relJSON = #"{"tag_name":"v1.2.0","draft":false,"prerelease":false,"body":"새 기능","assets":[{"name":"DinoPet-mac.zip","browser_download_url":"https://example.com/a.zip"},{"name":"SHA256SUMS","browser_download_url":"https://example.com/s"}]}"#
+    let rel = Updater.parseRelease(Data(relJSON.utf8))
+    check("update: release JSON parse", rel?.version == "v1.2.0" && rel?.assets.count == 2 && rel?.notes == "새 기능")
+    check("update: drafts and junk ignored", Updater.parseRelease(Data(#"{"tag_name":"v9","draft":true}"#.utf8)) == nil && Updater.parseRelease(Data("<html>".utf8)) == nil)
+    let blob = Data("dino".utf8)
+    let sums = Updater.parseSums("\(Updater.sha256(blob))  DinoPet-mac.zip\n\(String(repeating: "0", count: 64)) *DinoPet-win-x64.exe\n")
+    check("update: SHA256SUMS parse", sums.count == 2 && sums["DinoPet-win-x64.exe"] != nil)
+    check("update: SHA256 match accepted", Updater.verify(blob, name: "DinoPet-mac.zip", sums: sums))
+    check("update: SHA256 mismatch rejected", !Updater.verify(Data("evil".utf8), name: "DinoPet-mac.zip", sums: sums) && !Updater.verify(blob, name: "missing.zip", sums: sums))
+
     // AI connection status
     check("ai: not found → missing", AIConnect.classify(found: false, output: "", exitCode: 0) == .missing)
     check("ai: loggedIn false → loggedOut", AIConnect.classify(found: true, output: "{\"loggedIn\": false}", exitCode: 1) == .loggedOut)
@@ -157,6 +169,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var statusItem: NSStatusItem!
     private var pendingPermission: (id: String, tool: String, input: [String: Any])?
     let actions = ActionQueue()
+    private var updateTimer: Timer?
+    private var updating = false
+    private var offeredVersion: String?
     private var turnSteps: [String] = []
     private var actionTimer: Timer?
     private var announcedWait = false
@@ -220,6 +235,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Look.refresh()
 
         brain.onEvent = { [weak self] e in self?.handle(e) }
+        Updater.cleanup()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in self?.checkForUpdate(manual: false) }
+        updateTimer = Timer.scheduledTimer(withTimeInterval: 24 * 3600, repeats: true) { [weak self] _ in self?.checkForUpdate(manual: false) }
         if store.state.hatched && store.state.friendName != nil {
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.ensureAI(offer: true, then: nil) }
         }
@@ -568,16 +586,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func showConnectCard(_ st: AIStatus) {
         guard !installing else { return }
         connectCard = true
-        let account = "Claude 계정이 필요해요. 없으면 claude.ai 에서 가입할 수 있어요."
+        let account = "Claude 계정이 필요해 (claude.ai에서 가입)."
         let kid = store.state.kidMode ? " (보호자 확인)" : ""
         if installFailed {
-            chat.showConnect("설치가 잘 안 됐어. 안내 페이지를 보고 같이 설치해 보자!\n" + account,
+            chat.showConnect("설치가 잘 안 됐어. 안내 페이지를 보고 같이 해 보자!\n" + account,
                              primary: "설치 안내 페이지 열기", details: "curl -fsSL https://claude.ai/install.sh | bash\n\n" + installLog)
         } else if st == .missing {
-            chat.showConnect("🔌 AI 친구(Claude Code)가 아직 설치되지 않았어.\n" + account,
+            chat.showConnect("🔌 AI 친구(Claude Code)가 아직 없어.\n" + account,
                              primary: "자동으로 설치하기" + kid, details: "공식 설치 스크립트를 실행해요:\ncurl -fsSL https://claude.ai/install.sh | bash")
         } else {
-            chat.showConnect("🔑 AI 친구는 설치돼 있는데 로그인이 필요해. 브라우저에서 로그인하고 돌아와 줘!\n" + account,
+            chat.showConnect("🔑 로그인만 하면 돼! 브라우저에서 로그인하고 돌아와 줘.\n" + account,
                              primary: "로그인하기" + kid, details: "새 터미널 창에서 실행해요: claude auth login")
         }
     }
@@ -588,6 +606,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         case 0:
             if installFailed { NSWorkspace.shared.open(AIConnect.installGuideURL); showConnectCard(st); return }
             if store.state.kidMode && !parentGate("AI 친구를 \(st == .missing ? "설치" : "로그인")하려면 보호자 확인이 필요해요.") {
+                showConnectCard(st); return
+            }
+            if st == .missing && AIConnect.disabled {
+                dinoSays("지금은 테스트 모드(DINOPET_NO_AI=1)라서 진짜로 설치하지는 않아!")
                 showConnectCard(st); return
             }
             if st == .missing { runInstall() } else {
@@ -697,6 +719,65 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         return true
     }
+
+    // MARK: Updates (GitHub Releases)
+
+    /// Not while the dino is working, waiting to run something, or asking for permission.
+    private var busyForUpdate: Bool { brain.busy || actions.count > 0 || pendingPermission != nil || installing || designing }
+
+    func checkForUpdate(manual: Bool) {
+        guard !updating else { return }
+        Updater.check { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let f):
+                if manual { let (msg, why) = Updater.message(f); self.updateAlert(msg, details: why) }
+            case .success(nil):
+                if manual { self.pet.say("지금이 제일 새 버전이야! (v\(Updater.current)) 🦖", duration: 3, speak: false) }
+            case .success(let rel?):
+                if !manual && self.offeredVersion == rel.version { return }   // asked already; again tomorrow or from the menu
+                self.offerUpdate(rel, manual: manual)
+            }
+        }
+    }
+
+    private func offerUpdate(_ rel: Updater.Release, manual: Bool) {
+        if busyForUpdate {      // try again in a few minutes
+            DispatchQueue.main.asyncAfter(deadline: .now() + 300) { [weak self] in self?.offerUpdate(rel, manual: manual) }
+            return
+        }
+        offeredVersion = rel.version
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "🦖 새 버전 \(rel.version)이 나왔어요!"
+        let git = Updater.isGitCheckout()
+        alert.informativeText = "지금 버전: v\(Updater.current)\n\n" + (rel.notes.isEmpty ? "" : rel.notes + "\n\n")
+            + (git ? "이 앱은 git으로 받은 폴더에서 실행 중이에요. Fork에서 pull 받은 뒤 다시 빌드해 주세요."
+                   : "업데이트하면 앱이 잠깐 꺼졌다가 다시 켜져요. 디노와 나눈 이야기와 설정은 그대로예요.")
+        if git { alert.addButton(withTitle: "확인"); alert.runModal(); return }
+        alert.addButton(withTitle: "업데이트")
+        alert.addButton(withTitle: "나중에")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        if store.state.kidMode && !parentGate("앱을 업데이트하려면 보호자 확인이 필요해요.") { return }
+        updating = true
+        pet.say("새 옷 갈아입는 중… 금방 돌아올게! 🦖", duration: 6, speak: false)
+        Updater.install(rel) { [weak self] f in
+            guard let self, let f else { return }
+            self.updating = false
+            let (msg, why) = Updater.message(f)
+            self.updateAlert(msg, details: why)
+        }
+    }
+
+    private func updateAlert(_ msg: String, details: String) {
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = msg
+        a.informativeText = "자세히: " + details
+        a.runModal()
+    }
+
+    @objc func menuCheckUpdate() { checkForUpdate(manual: true) }
 
     // MARK: Personality
 
@@ -996,6 +1077,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let mode = item(s.kidMode ? "🖥️ 컴퓨터 조작 켜기 (보호자 확인)…" : "✅ 컴퓨터 조작 켜짐 — 끄기", #selector(menuMode))
         m.addItem(mode)
         m.addItem(item("🔌 AI 연결하기", #selector(menuConnectAI)))
+        m.addItem(item("업데이트 확인 (v\(Updater.current))", #selector(menuCheckUpdate)))
         m.addItem(item("이름 바꾸기…", #selector(menuRename)))
         m.addItem(item("알부터 다시 시작…", #selector(menuReset)))
         m.addItem(.separator())

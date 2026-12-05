@@ -14,6 +14,9 @@ public sealed class App : ApplicationContext
     readonly System.Windows.Forms.Timer careTimer = new() { Interval = 60_000 };
     (string id, string tool, JsonNode input)? pending;
     readonly ActionQueue actions = new();
+    readonly System.Windows.Forms.Timer updateTimer = new() { Interval = 24 * 3600 * 1000 };
+    bool updating;
+    string offeredVersion;
     readonly System.Windows.Forms.Timer actionTimer = new() { Interval = 250 };
     bool announcedWait;
     readonly List<string> turnSteps = new();
@@ -89,6 +92,10 @@ public sealed class App : ApplicationContext
         tray.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) OpenChat(); };
 
         if (store.State.Hatched) WelcomeBack();
+        Updater.Cleanup();
+        PetForm.After(30_000, () => CheckForUpdate(false));
+        updateTimer.Tick += (_, _) => CheckForUpdate(false);
+        updateTimer.Start();
         if (store.State.Hatched && store.State.FriendName != null) PetForm.After(2000, () => EnsureAI(true, null));
         careTimer.Tick += (_, _) => CareCheck();
         careTimer.Start();
@@ -368,6 +375,44 @@ public sealed class App : ApplicationContext
         chat.Append(ChatForm.Role.System, allow ? $"✅ 허용함: {ActionQueue.Friendly(tool)}" + (always ? " (이 대화 동안 항상)" : "") : $"❌ 거부함: {ActionQueue.Friendly(tool)}");
     }
 
+    // MARK: Updates (GitHub Releases)
+
+    /// Not while the dino is working, waiting to run something, or asking for permission.
+    bool BusyForUpdate => brain.Busy || actions.Count > 0 || pending != null || installing || designing;
+
+    async void CheckForUpdate(bool manual)
+    {
+        if (updating) return;
+        var (rel, fail, detail) = await Updater.Check();
+        if (fail != Updater.Failure.None) { if (manual) UpdateAlert(Updater.Message(fail, detail)); return; }
+        if (rel == null) { if (manual) pet.Say($"지금이 제일 새 버전이야! (v{Updater.Current}) 🦖", 3, speak: false); return; }
+        if (!manual && offeredVersion == rel.Version) return;     // asked already; again tomorrow or from the menu
+        OfferUpdate(rel);
+    }
+
+    async void OfferUpdate(Updater.Release rel)
+    {
+        if (BusyForUpdate) { PetForm.After(300_000, () => OfferUpdate(rel)); return; }
+        offeredVersion = rel.Version;
+        bool git = Updater.IsGitCheckout();
+        string text = $"지금 버전: v{Updater.Current}\n\n" + (rel.Notes.Length == 0 ? "" : rel.Notes + "\n\n")
+            + (git ? "이 앱은 git으로 받은 폴더에서 실행 중이에요. Fork에서 pull 받으면 새 버전이 돼요."
+                   : "업데이트하면 앱이 잠깐 꺼졌다가 다시 켜져요. 디노와 나눈 이야기와 설정은 그대로예요.\n\n지금 업데이트할까요?");
+        string title = $"🦖 새 버전 {rel.Version}이 나왔어요!";
+        if (git) { MessageBox.Show(text, title, MessageBoxButtons.OK, MessageBoxIcon.Information); return; }
+        if (MessageBox.Show(text, title, MessageBoxButtons.YesNo, MessageBoxIcon.Information) != DialogResult.Yes) return;
+        if (store.State.KidMode && !ParentGate("앱을 업데이트하려면 보호자 확인이 필요해요.")) return;
+        updating = true;
+        pet.Say("새 옷 갈아입는 중… 금방 돌아올게! 🦖", 6, speak: false);
+        var (fail, detail) = await Updater.Install(rel);
+        if (fail == Updater.Failure.None) { ExitThread(); return; }
+        updating = false;
+        UpdateAlert(Updater.Message(fail, detail));
+    }
+
+    static void UpdateAlert((string msg, string why) m) =>
+        MessageBox.Show(m.msg + "\n\n자세히: " + m.why, "DinoPet 업데이트", MessageBoxButtons.OK, MessageBoxIcon.Information);
+
     void AskPersona(string name)
     {
         askingPersona = true;
@@ -415,16 +460,16 @@ public sealed class App : ApplicationContext
     {
         if (installing) return;
         connectCard = true;
-        const string account = "Claude 계정이 필요해요. 없으면 claude.ai 에서 가입할 수 있어요.";
+        const string account = "Claude 계정이 필요해 (claude.ai에서 가입).";
         string kid = store.State.KidMode ? " (보호자 확인)" : "";
         if (installFailed)
-            chat.ShowConnect("설치가 잘 안 됐어. 안내 페이지를 보고 같이 설치해 보자!\n" + account,
+            chat.ShowConnect("설치가 잘 안 됐어. 안내 페이지를 보고 같이 해 보자!\n" + account,
                 "설치 안내 페이지 열기", "PowerShell: " + AIConnect.InstallCommand + "\n\n" + installLog);
         else if (st == AIStatus.Missing)
-            chat.ShowConnect("🔌 AI 친구(Claude Code)가 아직 설치되지 않았어.\n" + account,
+            chat.ShowConnect("🔌 AI 친구(Claude Code)가 아직 없어.\n" + account,
                 "자동으로 설치하기" + kid, "공식 설치 스크립트를 실행해요 (PowerShell):\n" + AIConnect.InstallCommand);
         else
-            chat.ShowConnect("🔑 AI 친구는 설치돼 있는데 로그인이 필요해. 브라우저에서 로그인하고 돌아와 줘!\n" + account,
+            chat.ShowConnect("🔑 로그인만 하면 돼! 브라우저에서 로그인하고 돌아와 줘.\n" + account,
                 "로그인하기" + kid, "새 명령 창에서 실행해요: claude auth login");
     }
 
@@ -437,6 +482,12 @@ public sealed class App : ApplicationContext
                 if (installFailed) { AIConnect.OpenUrl(AIConnect.InstallGuideUrl); ShowConnectCard(st); return; }
                 if (store.State.KidMode && !ParentGate($"AI 친구를 {(st == AIStatus.Missing ? "설치" : "로그인")}하려면 보호자 확인이 필요해요."))
                 { ShowConnectCard(st); return; }
+                if (st == AIStatus.Missing && AIConnect.Disabled)
+                {
+                    DinoSays("지금은 테스트 모드(DINOPET_NO_AI=1)라서 진짜로 설치하지는 않아!");
+                    ShowConnectCard(st);
+                    return;
+                }
                 if (st == AIStatus.Missing) RunInstall();
                 else
                 {
@@ -835,6 +886,7 @@ public sealed class App : ApplicationContext
         m.Items.Add(new ToolStripSeparator());
         m.Items.Add(Item(s.KidMode ? "🖥️ 컴퓨터 조작 켜기 (보호자 확인)…" : "✅ 컴퓨터 조작 켜짐 — 끄기", ToggleMode));
         m.Items.Add(Item("🔌 AI 연결하기", ConnectFromMenu));
+        m.Items.Add(Item($"업데이트 확인 (v{Updater.Current})", () => CheckForUpdate(true)));
         m.Items.Add(Item("이름 바꾸기…", Rename));
         m.Items.Add(Item("알부터 다시 시작…", ResetEgg));
         m.Items.Add(new ToolStripSeparator());

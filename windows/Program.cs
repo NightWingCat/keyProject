@@ -50,6 +50,18 @@ static class SelfTest
         Check("plain command runs right away", !ActionQueue.NeedsQuiet("Bash", Cmd("ls ~/Desktop")));
         Check("windows sendkeys needs quiet", ActionQueue.NeedsQuiet("Bash", Cmd("powershell -c \"$w.SendKeys('a')\"")));
 
+        // updates
+        Check("update: version compare", Updater.Compare("v1.2.10", "1.2.9") > 0 && Updater.Compare("1.1", "1.1.0") == 0 && Updater.Compare("v1.0.0", "1.1.0") < 0 && Updater.Compare("2.0.0-beta", "1.9.9") > 0);
+        var rel = Updater.ParseRelease("{\"tag_name\":\"v1.2.0\",\"draft\":false,\"prerelease\":false,\"body\":\"새 기능\",\"assets\":[{\"name\":\"DinoPet-win-x64.exe\",\"browser_download_url\":\"https://example.com/a.exe\"},{\"name\":\"SHA256SUMS\",\"browser_download_url\":\"https://example.com/s\"}]}");
+        Check("update: release JSON parse", rel?.Version == "v1.2.0" && rel.Assets.Count == 2 && rel.Notes == "새 기능");
+        Check("update: drafts and junk ignored", Updater.ParseRelease("{\"tag_name\":\"v9\",\"draft\":true}") == null && Updater.ParseRelease("<html>") == null);
+        var blob = System.Text.Encoding.UTF8.GetBytes("dino");
+        var sums = Updater.ParseSums($"{new string('0', 64)}  DinoPet-mac.zip\n{Updater.Sha256(blob)} *DinoPet-win-x64.exe\n");
+        Check("update: SHA256SUMS parse", sums.Count == 2 && sums.ContainsKey("DinoPet-mac.zip"));
+        Check("update: SHA256 match accepted", Updater.Verify(blob, "DinoPet-win-x64.exe", sums));
+        Check("update: SHA256 mismatch rejected", !Updater.Verify(System.Text.Encoding.UTF8.GetBytes("evil"), "DinoPet-win-x64.exe", sums) && !Updater.Verify(blob, "missing.exe", sums));
+        Check("update: version from VERSION file", Updater.Current == "1.1.0");
+
         // AI connection status
         Check("ai: not found → missing", AIConnect.Classify(false, "", 0) == AIStatus.Missing);
         Check("ai: loggedIn false → loggedOut", AIConnect.Classify(true, "{\"loggedIn\": false}", 1) == AIStatus.LoggedOut);
