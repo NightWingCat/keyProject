@@ -97,6 +97,9 @@ public sealed class App : ApplicationContext
         if (store.State.Hatched) WelcomeBack();
         Updater.Cleanup();
         SetUpLan();
+        adapterTimer = new System.Windows.Forms.Timer { Interval = 3000 };
+        adapterTimer.Tick += (_, _) => WatchAdapter();
+        adapterTimer.Start();
         PetForm.After(30_000, () => CheckForUpdate(false));
         updateTimer.Tick += (_, _) => CheckForUpdate(false);
         updateTimer.Start();
@@ -348,7 +351,7 @@ public sealed class App : ApplicationContext
                 chat.HideApproval();
                 pending = null;
                 pet.Emote = Emote.None;
-                if (Brain.FindClaude() == null || AIConnect.IsAuthError(f.Message))
+                if (Adapter.Active == null && (Brain.FindClaude() == null || AIConnect.IsAuthError(f.Message)))
                 {
                     aiStatus = Brain.FindClaude() == null ? AIStatus.Missing : AIStatus.LoggedOut;
                     if (lastSent is string t1) pendingAI = () => Send(t1);
@@ -940,6 +943,9 @@ public sealed class App : ApplicationContext
                 }
                 StartConnectPoll();
                 break;
+            case 3:
+                ShowAdapterPrompt();          // the copy card takes the connect card's place; polling keeps running
+                break;
             case 1:
                 connectPoll.Stop();
                 pendingAI = null;
@@ -1016,8 +1022,93 @@ public sealed class App : ApplicationContext
         if (next != null) { if (announce) PetForm.After(1200, next); else next(); }
     }
 
+    // MARK: External AI adapter (Claude stays the default)
+
+    System.Windows.Forms.Timer adapterTimer;
+    string adapterOffered;                 // hash we already asked about (or reported as broken)
+    bool adapterTesting;
+
+    /// "다른 AI를 쓰고 있다면?": the dino hands over a prompt for the user's other AI, with real paths filled in.
+    void ShowAdapterPrompt()
+    {
+        try { Directory.CreateDirectory(Adapter.Dir); } catch { }
+        string text = Adapter.Prompt(Environment.ProcessPath ?? "DinoPet.exe", store.Dir, Adapter.Dir);
+        if (!chat.IsOpen) OpenChat();
+        DinoSays("다른 AI를 쓰고 있다면, 아래 프롬프트를 그 AI한테 붙여 넣어 줘! 그러면 그 AI가 나랑 알아서 연결해 줄 거야.");
+        chat.Append(ChatForm.Role.System, "📋 다른 AI에게 붙여 넣을 프롬프트\n─────────\n" + text + "\n─────────");
+        adapterOffered = null;
+        LanCard("이 프롬프트를 복사해서 쓰고 있는 AI(예: Gemini CLI, Codex 같은 터미널 AI)에게 붙여 넣어 줘. 그 AI가 어댑터를 만들면 내가 알아채고 연결할지 물어볼게.",
+            "📋 프롬프트 복사", "어댑터 폴더 열기", "닫기", null, i =>
+            {
+                if (i == 0) { try { Clipboard.SetText(text); DinoSays("복사했어! 그 AI한테 붙여 넣어 줘 📋"); } catch { chat.Append(ChatForm.Role.Error, "복사하지 못했어. 위 글을 직접 골라서 복사해 줘."); } }
+                else if (i == 1) { try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Adapter.Dir) { UseShellExecute = true }); } catch { } }
+            });
+    }
+
+    /// Every few seconds: a new or changed adapter.json → ask once (the approved hash must match exactly).
+    void WatchAdapter()
+    {
+        if (!store.State.Hatched || adapterTesting || Adapter.Current() is not { } cur) return;
+        if (cur.Hash == store.State.AdapterHash || cur.Hash == adapterOffered) return;
+        adapterOffered = cur.Hash;
+        if (cur.Config is not AdapterConfig c)
+        {
+            if (!chat.IsOpen) OpenChat();
+            chat.Append(ChatForm.Role.Error, $"adapter.json을 읽지 못했어: {cur.Error ?? "규격에 맞지 않아요."} (그 AI한테 이 문장을 알려 주면 고쳐 줄 거야)");
+            return;
+        }
+        bool changed = store.State.AdapterHash != null && store.State.AdapterName == c.Name;
+        pet.Emote = Emote.Bang;
+        LanCard($"🔌 {c.Name}랑 연결할까?{(changed ? " (어댑터 내용이 바뀌어서 다시 물어봐)" : "")}\n연결하면 대화·성격 배우기·외형 그리기를 {c.Name}가 맡아. 컴퓨터 조작은 Claude에서만 돼.",
+            "연결", "취소", null,
+            $"실행할 명령: {string.Join(" ", new[] { c.Command }.Concat(c.Args))}\n작업 폴더: {Adapter.Dir}\n그림 입력: {(c.SupportsImages ? "예" : "아니요")}",
+            i => { if (i == 0) ConnectAdapter(c, cur.Hash); });
+    }
+
+    void ConnectAdapter(AdapterConfig c, string hash)
+    {
+        if (store.State.KidMode && !ParentGate($"다른 AI({c.Name})를 연결하려면 보호자 확인이 필요해요.")) return;
+        adapterTesting = true;
+        chat.SetStatus($"{c.Name} 연결 시험하는 중");
+        pet.Emote = Emote.Think;
+        Adapter.Run(c, Adapter.PingRequest(), Ui, (reply, error, stderr) =>
+        {
+            adapterTesting = false;
+            chat.SetStatus(null);
+            pet.Emote = Emote.None;
+            if (Adapter.Current()?.Hash != hash) { DinoSays("그사이 어댑터가 바뀌었어. 다시 물어볼게!"); return; }
+            if (reply == null)
+            {
+                chat.Append(ChatForm.Role.Error, $"{c.Name} 연결 시험이 실패했어: {error}");
+                LanCard($"{c.Name} 연결이 안 됐어. 그 AI한테 '--check-adapter 결과를 보고 고쳐 줘'라고 부탁해 봐!", "다시 시험", "닫기", null,
+                    string.IsNullOrEmpty(stderr) ? null : stderr.Length > 800 ? stderr[^800..] : stderr, i => { if (i == 0) ConnectAdapter(c, hash); });
+                return;
+            }
+            store.Update(s => { s.AdapterHash = hash; s.AdapterName = c.Name; });
+            brain.Reset();
+            aiStatus = AIStatus.Ok;
+            pet.Celebrate();
+            if (!chat.IsOpen) OpenChat();
+            DinoSays($"연결됐다! 이제 {c.Name}랑 같이 이야기하자 🦖");
+            chat.Append(ChatForm.Role.System, $"🔌 {c.Name}의 첫인사: {(reply.Length > 200 ? reply[..200] : reply)}");
+            Connected(false);
+        });
+    }
+
+    void BackToClaude()
+    {
+        string name = store.State.AdapterName ?? "다른 AI";
+        adapterOffered = Adapter.Current()?.Hash;          // don't ask again about the same file
+        store.Update(s => { s.AdapterHash = null; s.AdapterName = null; });
+        brain.Reset();
+        aiStatus = null;
+        pet.Say($"{name} 연결을 끊고 Claude로 돌아왔어!", 3, speak: false);
+        EnsureAI(true, null);
+    }
+
     void ConnectFromMenu()
     {
+        adapterOffered = null;
         aiStatus = null;
         if (!store.State.Hatched) { pet.Say("먼저 알에서 나와야 해요!"); return; }
         AIConnect.Check(Ui, st =>
@@ -1172,7 +1263,7 @@ public sealed class App : ApplicationContext
             chat.ShowCard("🎨 새로 그리는 거라 AI 사용량(토큰)이 조금 들어! 그려 볼까?", "그려 줘", "취소", "그려 줘 · 다음부터 묻지 않기");
             return;
         }
-        Draw(null, !store.State.KidMode);
+        Draw(null, !store.State.KidMode && Adapter.Active == null);
     }
 
     void Draw(string reference, bool referenceAllowed)
@@ -1222,11 +1313,11 @@ public sealed class App : ApplicationContext
     {
         switch (card, i)
         {
-            case (DesignCard.Ask, 0): Draw(null, !store.State.KidMode); break;
+            case (DesignCard.Ask, 0): Draw(null, !store.State.KidMode && Adapter.Active == null); break;
             case (DesignCard.Ask, 2):
                 store.Update(s => s.DesignAsk = false);
                 chat.Append(ChatForm.Role.System, "다음부터는 묻지 않고 바로 그릴게. (오른쪽 클릭 → \"그리기 전에 사용량 안내\"로 다시 켤 수 있어)");
-                Draw(null, !store.State.KidMode);
+                Draw(null, !store.State.KidMode && Adapter.Active == null);
                 break;
             case (DesignCard.Reference, 0):
                 designing = true;
@@ -1254,7 +1345,7 @@ public sealed class App : ApplicationContext
             case (DesignCard.Failed, 0):
                 Look.Preview = null;
                 chat.Append(ChatForm.Role.System, "다시 그리면 AI 사용량이 또 조금 들어.");
-                Draw(null, !store.State.KidMode);
+                Draw(null, !store.State.KidMode && Adapter.Active == null);
                 break;
             default:
                 Look.Preview = null;
@@ -1388,9 +1479,19 @@ public sealed class App : ApplicationContext
         m.Items.Add(Item("성장 장식 보이기 (목도리·날개·왕관)", () => { store.Update(x => x.ShowDecor = !x.ShowDecor); lan?.LookChanged(); }, s.ShowDecor));
         m.Items.Add(Item("그리기 전에 사용량 안내", () => store.Update(x => x.DesignAsk = !x.DesignAsk), s.DesignAsk));
         m.Items.Add(new ToolStripSeparator());
-        m.Items.Add(Item(s.KidMode ? "🖥️ 컴퓨터 조작 켜기 (보호자 확인)…" : "✅ 컴퓨터 조작 켜짐 — 끄기", ToggleMode));
-        m.Items.Add(LanMenu());
-        m.Items.Add(Item("🔌 AI 연결하기", ConnectFromMenu));
+        if (Adapter.Active is AdapterConfig ad)
+        {
+            m.Items.Add(new ToolStripMenuItem("🖥️ 컴퓨터 조작은 Claude에서만 돼") { Enabled = false });
+            m.Items.Add(LanMenu());
+            m.Items.Add(new ToolStripMenuItem($"✅ {ad.Name} 연결됨") { Enabled = false });
+            m.Items.Add(Item("Claude로 돌아가기", BackToClaude));
+        }
+        else
+        {
+            m.Items.Add(Item(s.KidMode ? "🖥️ 컴퓨터 조작 켜기 (보호자 확인)…" : "✅ 컴퓨터 조작 켜짐 — 끄기", ToggleMode));
+            m.Items.Add(LanMenu());
+            m.Items.Add(Item("🔌 AI 연결하기", ConnectFromMenu));
+        }
         m.Items.Add(Item($"업데이트 확인 (v{Updater.Current})", () => CheckForUpdate(true)));
         m.Items.Add(Item("이름 바꾸기…", Rename));
         m.Items.Add(Item("알부터 다시 시작…", ResetEgg));

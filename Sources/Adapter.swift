@@ -101,6 +101,7 @@ enum Adapter {
         let p = Process()
         if c.command.contains("/") { p.executableURL = URL(fileURLWithPath: (c.command as NSString).expandingTildeInPath); p.arguments = c.args }
         else { p.executableURL = URL(fileURLWithPath: "/usr/bin/env"); p.arguments = [c.command] + c.args }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         p.currentDirectoryURL = dir
         var env = ProcessInfo.processInfo.environment
         let home = NSHomeDirectory()
@@ -171,7 +172,7 @@ enum Adapter {
         [DinoPet 외부 AI 어댑터 규격 v1]
         1. 어댑터 폴더에 adapter.json을 만들어:
            {"name": "표시 이름(예: Gemini CLI)", "command": "실행 파일(절대 경로 권장)", "args": ["인자", "..."], "supportsImages": false}
-           - 필요하면 같은 폴더에 변환 스크립트(예: adapter.py\(windows ? ", adapter.ps1" : ", adapter.sh")를 두고 command/args로 그걸 실행해도 돼.\(windows ? "\n   - Windows에서 .ps1/.cmd는 command를 \"powershell.exe\"(args: [\"-NoProfile\",\"-ExecutionPolicy\",\"Bypass\",\"-File\",\"스크립트 경로\"])나 \"cmd.exe\"(args: [\"/c\",\"스크립트 경로\"])로 지정해." : "\n   - 스크립트는 실행 권한(chmod +x)을 주거나 command를 /usr/bin/python3 같은 인터프리터로 지정해.")
+           - 필요하면 같은 폴더에 변환 스크립트(예: adapter.py\(windows ? ", adapter.ps1" : ", adapter.sh"))를 두고 command/args로 그걸 실행해도 돼.\(windows ? "\n   - Windows에서 .ps1/.cmd는 command를 \"powershell.exe\"(args: [\"-NoProfile\",\"-ExecutionPolicy\",\"Bypass\",\"-File\",\"스크립트 경로\"])나 \"cmd.exe\"(args: [\"/c\",\"스크립트 경로\"])로 지정해." : "\n   - 스크립트는 실행 권한(chmod +x)을 주거나 command를 /usr/bin/python3 같은 인터프리터로 지정해.")
            - 작업 폴더는 어댑터 폴더야. 창 없이 실행되고, 키보드 입력은 받을 수 없어.
         2. DinoPet은 대화 한 턴마다 command를 새로 실행하고, stdin으로 JSON 하나를 보낸 뒤 stdin을 닫아:
            {"v":1, "system":"시스템 지시", "messages":[{"role":"user"|"assistant", "content":"..."}], "images":["base64 PNG", ...](supportsImages일 때만, 없을 수 있음), "wantJson": true|false}

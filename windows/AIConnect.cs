@@ -62,6 +62,7 @@ public static class AIConnect
     /// Checks in the background; `done` runs on the UI thread.
     public static void Check(SynchronizationContext ui, Action<AIStatus> done)
     {
+        if (Adapter.Active != null) { ui.Post(_ => done(AIStatus.Ok), null); return; }    // the user's own external AI
         new Thread(() =>
         {
             AIStatus st;

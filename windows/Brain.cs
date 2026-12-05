@@ -40,6 +40,7 @@ public sealed class Brain
 
     public void Send(string text)
     {
+        if (Adapter.Active is AdapterConfig ad) { SendViaAdapter(ad, text); return; }
         if (proc == null || proc.HasExited)
         {
             try { Start(); }
@@ -68,6 +69,7 @@ public sealed class Brain
 
     public void Interrupt()
     {
+        if (Busy && adapterProc is Process ap) { try { ap.Kill(true); } catch { } return; }
         if (!Busy || proc == null || proc.HasExited) return;
         Write(new JsonObject
         {
@@ -92,12 +94,45 @@ public sealed class Brain
         proc = null;
         stdin = null;
         Busy = false;
+        try { adapterProc?.Kill(true); } catch { }
+        adapterHistory.Clear();
         SessionAllowed.Clear();
         Store.Shared.Update(s => s.SessionId = null);
         KillProcess(p);
     }
 
     public void Shutdown() => KillProcess(proc);
+
+    // External AI adapter (conversation only, no tools)
+
+    Process adapterProc;
+    readonly List<(string role, string content)> adapterHistory = new();
+
+    void SendViaAdapter(AdapterConfig ad, string text)
+    {
+        Busy = true;
+        adapterHistory.Add(("user", $"[지금 시각: {Companion.TimeNote()}]\n{text}"));
+        if (adapterHistory.Count > 30) adapterHistory.RemoveRange(0, adapterHistory.Count - 30);
+        string system = SystemPrompt() + $"\n\n[연결 방식] 지금은 {ad.Name}로 대화 중이라 도구를 쓸 수 없어. 명령 실행·앱 조작·파일 작업은 할 수 없다고 솔직히 말하고, 말로만 도와줘.";
+        var req = Adapter.Request(system, adapterHistory, null, false);
+        Adapter.Run(ad, req, ui, (reply, error, _) =>
+        {
+            adapterProc = null;
+            Busy = false;
+            if (reply != null)
+            {
+                adapterHistory.Add(("assistant", reply));
+                Emit(new Text(reply));
+                Emit(new Done(false, null));
+            }
+            else
+            {
+                if (adapterHistory.Count > 0) adapterHistory.RemoveAt(adapterHistory.Count - 1);
+                if (error == "멈췄어요.") Emit(new Done(false, null));
+                else Emit(new Failed($"{ad.Name} 연결에 문제가 생겼어요: {error}"));
+            }
+        }, started: p => ui.Post(_ => adapterProc = p, null));
+    }
 
     /// Restart with a fresh system prompt (personality changed) but keep the conversation.
     public void RefreshPrompt()

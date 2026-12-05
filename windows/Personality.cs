@@ -181,6 +181,15 @@ public static class OneShot
                            string[] tools = null)
     {
         void Finish(string r, string e) => ui.Post(_ => done(r, e), null);
+        if (Adapter.Active is AdapterConfig ad)
+        {
+            if (tools != null && tools.Length > 0) { Finish(null, "웹에서 찾아보기는 Claude에 연결했을 때만 돼요."); return; }
+            var (text, images) = Adapter.Split(content);
+            if (images.Count > 0 && !ad.SupportsImages) { Finish(null, $"연결된 AI({ad.Name})는 그림을 볼 수 없어요. 글로 설명해 줘!"); return; }
+            var req = Adapter.Request(system, new[] { ("user", text) }, images, system.Contains("JSON"));
+            Adapter.Run(ad, req, ui, (r, e, _) => done(r, e), Math.Min(timeoutMs, Adapter.TimeoutMs));
+            return;
+        }
         var found = Brain.FindClaude();
         if (found == null) { Finish(null, "Claude Code(claude)를 찾을 수 없어요."); return; }
         var msg = new JsonObject { ["type"] = "user", ["message"] = new JsonObject { ["role"] = "user", ["content"] = content } };

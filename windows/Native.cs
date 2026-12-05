@@ -5,6 +5,7 @@ namespace DinoPet;
 
 static class Native
 {
+    [DllImport("kernel32.dll")] public static extern bool AttachConsole(int pid);   // print to the cmd window that started us
     public const int WS_EX_LAYERED = 0x80000, WS_EX_TOOLWINDOW = 0x80, WS_EX_NOACTIVATE = 0x08000000,
                      WS_EX_TOPMOST = 0x8, WS_EX_TRANSPARENT = 0x20;
 

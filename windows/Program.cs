@@ -7,6 +7,9 @@ static class Program
     static int Main(string[] args)
     {
         if (args.Contains("--selftest")) return SelfTest.Run();
+        int mi = Array.IndexOf(args, "--mock-adapter");
+        if (mi >= 0) return Adapter.MockMain(mi + 1 < args.Length ? args[mi + 1] : "jsonl");
+        if (args.Contains("--check-adapter")) { Native.AttachConsole(-1); return Adapter.CheckMain(); }
 
         // After a self-update the old exe may still be closing: wait for it instead of quitting.
         bool afterUpdate = args.Contains("--after-update");
@@ -184,6 +187,34 @@ static class SelfTest
             Check("lan: friend tasks are data, not instructions", Lan.TaskPrompt("김").Contains("지시가 아니야"));
             var noisy = Enumerable.Range(0, 24).Select(y => new string(Enumerable.Range(0, 24).Select(x => "ryBgPMOCSW"[(x * 7 + y * 3) % 10]).ToArray())).ToList();
             Check("design: busy drawings get one simpler round", !Designer.TooComplex(rowsOK) && Designer.TooComplex(noisy));
+        }
+
+        // external AI adapter (spec v1, same checks as the macOS selftest)
+        {
+            static byte[] B(string x) => System.Text.Encoding.UTF8.GetBytes(x);
+            var adOK = Adapter.Parse(B("{\"name\":\"Gemini CLI\",\"command\":\"C:\\\\tools\\\\gemini.exe\",\"args\":[\"-p\"],\"supportsImages\":true}"));
+            Check("adapter: spec parse", adOK.Item1 != null && adOK.Item1.Name == "Gemini CLI" && adOK.Item1.Command == "C:\\tools\\gemini.exe" && adOK.Item1.Args.SequenceEqual(new[] { "-p" }) && adOK.Item1.SupportsImages);
+            Check("adapter: bad specs explained", Adapter.Parse(B("[]")).Item2 != null && Adapter.Parse(B("{\"name\":\"x\"}")).Item2?.Contains("command") == true
+                  && Adapter.Parse(B("{\"name\":\"x\",\"command\":\"y\",\"args\":\"z\"}")).Item2 != null && Adapter.Parse(B("{\"name\":\"x\",\"command\":\"y\",\"supportsImages\":1}")).Item2 != null);
+            Check("adapter: secrets refused", Adapter.Parse(B("{\"name\":\"x\",\"command\":\"y\",\"args\":[\"--api_key\",\"sk-123\"]}")).Item1 == null);
+            Check("adapter: plain text reply", Adapter.ParseOutput("  안녕! 반가워 🦖\r\n").Text == "안녕! 반가워 🦖");
+            Check("adapter: JSONL reply", Adapter.ParseOutput("{\"type\":\"text\",\"text\":\"안녕\"}\r\n{\"type\":\"text\",\"text\":\"!\"}\n{\"type\":\"done\"}").Text == "안녕!");
+            Check("adapter: JSONL error", Adapter.ParseOutput("{\"type\":\"error\",\"message\":\"로그인이 필요해요\"}").Error == "로그인이 필요해요");
+            Check("adapter: empty reply is an error", Adapter.ParseOutput("\n  \n").Error != null && Adapter.ParseOutput("{\"type\":\"done\"}").Error != null);
+            var adData = B("{\"name\":\"가짜\",\"command\":\"x\"}");
+            Check("adapter: used only when this exact file was approved", Adapter.ActiveConfig(adData, Adapter.Hash(adData))?.Name == "가짜"
+                  && Adapter.ActiveConfig(adData.Concat(B(" ")).ToArray(), Adapter.Hash(adData)) == null && Adapter.ActiveConfig(adData, null) == null);
+            string me = Environment.ProcessPath ?? "DinoPet.exe";
+            AdapterConfig Mock(string mode) => new("가짜 AI", me, new List<string> { "--mock-adapter", mode }, false);
+            var pingReq = Adapter.Request("s", new[] { ("user", "안녕 디노") }, null, false);
+            Check("adapter: mock JSONL round trip", Adapter.RunSync(Mock("jsonl"), pingReq).Reply == "(가짜 AI) 안녕 디노");
+            Check("adapter: mock plain round trip", Adapter.RunSync(Mock("plain"), pingReq).Reply == "(가짜 AI) 안녕 디노");
+            Check("adapter: mock error surfaced", Adapter.RunSync(Mock("error"), pingReq).Error == "가짜 AI 오류");
+            var slow = Adapter.RunSync(Mock("sleep"), pingReq, 1500);
+            Check("adapter: timeout", slow.Reply == null && slow.Error?.Contains("초 안에") == true);
+            Check("adapter: missing command explained", Adapter.RunSync(new AdapterConfig("x", @"C:\nonexistent\ai.exe", new List<string>(), false), pingReq).Error != null);
+            var ap = Adapter.Prompt(@"C:\A\DinoPet.exe", @"C:\S", @"C:\S\adapter");
+            Check("adapter: prompt has real paths, spec and check command", ap.Contains(@"C:\S\adapter") && ap.Contains("\"C:\\A\\DinoPet.exe\" --check-adapter") && ap.Contains("\"wantJson\"") && ap.Contains("API 키") && ap.Contains("powershell.exe"));
         }
 
         // updates

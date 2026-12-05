@@ -188,6 +188,31 @@ if cli.contains("--selftest") {
     check("lan: friend tasks are data, not instructions", Lan.taskPrompt(from: "김").contains("지시가 아니야"))
     check("design: busy drawings get one simpler round", !Designer.tooComplex(rowsOK) && Designer.tooComplex((0..<24).map { y in String((0..<24).map { x in ["r", "y", "B", "g", "P", "M", "O", "C", "S", "W"][(x * 7 + y * 3) % 10] }) }))
 
+    // external AI adapter (spec v1)
+    let adOK = Adapter.parse(Data(#"{"name":"Gemini CLI","command":"/usr/local/bin/gemini","args":["-p"],"supportsImages":true}"#.utf8))
+    check("adapter: spec parse", adOK.0 == AdapterConfig(name: "Gemini CLI", command: "/usr/local/bin/gemini", args: ["-p"], supportsImages: true))
+    check("adapter: bad specs explained", Adapter.parse(Data("[]".utf8)).1 != nil && Adapter.parse(Data(#"{"name":"x"}"#.utf8)).1?.contains("command") == true
+          && Adapter.parse(Data(#"{"name":"x","command":"y","args":"z"}"#.utf8)).1 != nil && Adapter.parse(Data(#"{"name":"x","command":"y","supportsImages":1}"#.utf8)).1 != nil)
+    check("adapter: secrets refused", Adapter.parse(Data(#"{"name":"x","command":"y","args":["--api_key","sk-123"]}"#.utf8)).0 == nil)
+    check("adapter: plain text reply", Adapter.parseOutput("  안녕! 반가워 🦖\n").text == "안녕! 반가워 🦖")
+    check("adapter: JSONL reply", Adapter.parseOutput(#"{"type":"text","text":"안녕"}"# + "\n" + #"{"type":"text","text":"!"}"# + "\n" + #"{"type":"done"}"#).text == "안녕!")
+    check("adapter: JSONL error", Adapter.parseOutput(#"{"type":"error","message":"로그인이 필요해요"}"#).error == "로그인이 필요해요")
+    check("adapter: empty reply is an error", Adapter.parseOutput("\n  \n").error != nil && Adapter.parseOutput(#"{"type":"done"}"#).error != nil)
+    let adData = Data(#"{"name":"가짜","command":"x"}"#.utf8)
+    check("adapter: used only when this exact file was approved", Adapter.activeConfig(data: adData, approved: Adapter.hash(adData))?.name == "가짜"
+          && Adapter.activeConfig(data: adData + Data(" ".utf8), approved: Adapter.hash(adData)) == nil && Adapter.activeConfig(data: adData, approved: nil) == nil)
+    let me = Bundle.main.executablePath ?? CommandLine.arguments[0]
+    func mock(_ mode: String) -> AdapterConfig { AdapterConfig(name: "가짜 AI", command: me, args: ["--mock-adapter", mode], supportsImages: false) }
+    let pingReq = Adapter.request(system: "s", messages: [["role": "user", "content": "안녕 디노"]], wantJson: false)
+    check("adapter: mock JSONL round trip", Adapter.runSync(mock("jsonl"), request: pingReq).reply == "(가짜 AI) 안녕 디노")
+    check("adapter: mock plain round trip", Adapter.runSync(mock("plain"), request: pingReq).reply == "(가짜 AI) 안녕 디노")
+    check("adapter: mock error surfaced", Adapter.runSync(mock("error"), request: pingReq).error == "가짜 AI 오류")
+    let slow = Adapter.runSync(mock("sleep"), request: pingReq, timeout: 1.5)
+    check("adapter: timeout", slow.reply == nil && slow.error?.contains("초 안에") == true)
+    check("adapter: missing command explained", Adapter.runSync(AdapterConfig(name: "x", command: "/nonexistent/ai", args: [], supportsImages: false), request: pingReq).error != nil)
+    let ap = Adapter.prompt(exe: "/A/DinoPet", stateDir: "/S", adapterDir: "/S/adapter")
+    check("adapter: prompt has real paths, spec and check command", ap.contains("/S/adapter") && ap.contains("'/A/DinoPet' --check-adapter") && ap.contains("\"wantJson\"") && ap.contains("API 키"))
+
     // updates
     check("update: version compare", Updater.compare("v1.2.10", "1.2.9") > 0 && Updater.compare("1.1", "1.1.0") == 0 && Updater.compare("v1.0.0", "1.1.0") < 0 && Updater.compare("2.0.0-beta", "1.9.9") > 0)
     let relJSON = #"{"tag_name":"v1.2.0","draft":false,"prerelease":false,"body":"새 기능","assets":[{"name":"DinoPet-mac.zip","browser_download_url":"https://example.com/a.zip"},{"name":"SHA256SUMS","browser_download_url":"https://example.com/s"}]}"#
@@ -402,6 +427,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         brain.onEvent = { [weak self] e in self?.handle(e) }
         Updater.cleanup()
         setUpLan()
+        adapterTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.watchAdapter() }
         DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in self?.checkForUpdate(manual: false) }
         updateTimer = Timer.scheduledTimer(withTimeInterval: 24 * 3600, repeats: true) { [weak self] _ in self?.checkForUpdate(manual: false) }
         if store.state.hatched && store.state.friendName != nil {
@@ -695,7 +721,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             chat.hideApproval()
             pendingPermission = nil
             pet.emote = .none
-            if Brain.findClaude() == nil || AIConnect.isAuthError(msg) {
+            if Adapter.active == nil && (Brain.findClaude() == nil || AIConnect.isAuthError(msg)) {
                 aiStatus = Brain.findClaude() == nil ? .missing : .loggedOut
                 if let t = lastSent { pendingAI = { [weak self] in self?.send(t) } }
                 offerConnect(aiStatus!)
@@ -794,6 +820,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 showConnectCard(st)
             }
             startConnectPoll()
+        case 3:
+            showAdapterPrompt()          // the copy card takes the connect card's place; polling keeps running
         case 1:
             stopConnectPoll()
             pendingAI = nil
@@ -863,7 +891,96 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let next { DispatchQueue.main.asyncAfter(deadline: .now() + (announce ? 1.2 : 0)) { next() } }
     }
 
+    // MARK: External AI adapter (Claude stays the default)
+
+    private var adapterTimer: Timer?
+    private var adapterOffered: String?          // hash we already asked about (or reported as broken)
+    private var adapterTesting = false
+
+    /// "다른 AI를 쓰고 있다면?": the dino hands over a prompt for the user's other AI, with real paths filled in.
+    private func showAdapterPrompt() {
+        try? FileManager.default.createDirectory(at: Adapter.dir, withIntermediateDirectories: true)
+        let text = Adapter.prompt(exe: Bundle.main.executablePath ?? "DinoPet", stateDir: store.dir.path, adapterDir: Adapter.dir.path)
+        if !chat.isOpen { openChat() }
+        dinoSays("다른 AI를 쓰고 있다면, 아래 프롬프트를 그 AI한테 붙여 넣어 줘! 그러면 그 AI가 나랑 알아서 연결해 줄 거야.")
+        chat.append(role: .system, "📋 다른 AI에게 붙여 넣을 프롬프트\n─────────\n" + text + "\n─────────")
+        adapterOffered = nil
+        lanCard("이 프롬프트를 복사해서 쓰고 있는 AI(예: Gemini CLI, Codex 같은 터미널 AI)에게 붙여 넣어 줘. 그 AI가 어댑터를 만들면 내가 알아채고 연결할지 물어볼게.",
+                "📋 프롬프트 복사", "어댑터 폴더 열기", "닫기") { [weak self] i in
+            guard let self else { return }
+            if i == 0 {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+                self.dinoSays("복사했어! 그 AI한테 붙여 넣어 줘 📋")
+            } else if i == 1 {
+                NSWorkspace.shared.open(Adapter.dir)
+            }
+        }
+    }
+
+    /// Every few seconds: a new or changed adapter.json → ask once (the approved hash must match exactly).
+    private func watchAdapter() {
+        guard store.state.hatched, !adapterTesting, let cur = Adapter.current() else { return }
+        guard cur.hash != store.state.adapterHash, cur.hash != adapterOffered else { return }
+        adapterOffered = cur.hash
+        guard let c = cur.config else {
+            if !chat.isOpen { openChat() }
+            chat.append(role: .error, "adapter.json을 읽지 못했어: \(cur.error ?? "규격에 맞지 않아요.") (그 AI한테 이 문장을 알려 주면 고쳐 줄 거야)")
+            return
+        }
+        let changed = store.state.adapterHash != nil && store.state.adapterName == c.name
+        pet.emote = .bang
+        lanCard("🔌 \(c.name)랑 연결할까?\(changed ? " (어댑터 내용이 바뀌어서 다시 물어봐)" : "")\n연결하면 대화·성격 배우기·외형 그리기를 \(c.name)가 맡아. 컴퓨터 조작은 Claude에서만 돼.",
+                "연결", "취소",
+                details: "실행할 명령: \(([c.command] + c.args).joined(separator: " "))\n작업 폴더: \(Adapter.dir.path)\n그림 입력: \(c.supportsImages ? "예" : "아니요")") { [weak self] i in
+            if i == 0 { self?.connectAdapter(c, hash: cur.hash) }
+        }
+    }
+
+    private func connectAdapter(_ c: AdapterConfig, hash: String) {
+        if store.state.kidMode && !parentGate("다른 AI(\(c.name))를 연결하려면 보호자 확인이 필요해요.") { return }
+        adapterTesting = true
+        chat.setStatus("\(c.name) 연결 시험하는 중")
+        pet.emote = .think
+        Adapter.run(c, request: Adapter.pingRequest) { [weak self] reply, error, stderr in
+            guard let self else { return }
+            self.adapterTesting = false
+            self.chat.setStatus(nil)
+            self.pet.emote = .none
+            guard Adapter.current()?.hash == hash else { self.dinoSays("그사이 어댑터가 바뀌었어. 다시 물어볼게!"); return }
+            guard let reply else {
+                self.chat.append(role: .error, "\(c.name) 연결 시험이 실패했어: \(error ?? "")")
+                self.lanCard("\(c.name) 연결이 안 됐어. 그 AI한테 '--check-adapter 결과를 보고 고쳐 줘'라고 부탁해 봐!", "다시 시험", "닫기",
+                             details: stderr.isEmpty ? nil : String(stderr.suffix(800))) { [weak self] i in
+                    if i == 0 { self?.connectAdapter(c, hash: hash) }
+                }
+                return
+            }
+            self.store.state.adapterHash = hash
+            self.store.state.adapterName = c.name
+            self.brain.reset()
+            self.aiStatus = .ok
+            self.pet.celebrate()
+            if !self.chat.isOpen { self.openChat() }
+            self.dinoSays("연결됐다! 이제 \(c.name)랑 같이 이야기하자 🦖")
+            self.chat.append(role: .system, "🔌 \(c.name)의 첫인사: \(reply.prefix(200))")
+            self.connected(announce: false)
+        }
+    }
+
+    @objc func menuBackToClaude() {
+        let name = store.state.adapterName ?? "다른 AI"
+        adapterOffered = Adapter.current()?.hash          // don't ask again about the same file
+        store.state.adapterHash = nil
+        store.state.adapterName = nil
+        brain.reset()
+        aiStatus = nil
+        pet.say("\(name) 연결을 끊고 Claude로 돌아왔어!", duration: 3, speak: false)
+        ensureAI(offer: true, then: nil)
+    }
+
     @objc func menuConnectAI() {
+        adapterOffered = nil
         aiStatus = nil
         if !store.state.hatched { pet.say("먼저 알에서 나와야 해요!"); return }
         AIConnect.check { [weak self] st in
@@ -1534,7 +1651,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             chat.showCard("🎨 새로 그리는 거라 AI 사용량(토큰)이 조금 들어! 그려 볼까?", "그려 줘", "취소", "그려 줘 · 다음부터 묻지 않기")
             return
         }
-        draw(reference: nil, referenceAllowed: !store.state.kidMode)
+        draw(reference: nil, referenceAllowed: !store.state.kidMode && Adapter.active == nil)   // web lookup needs Claude's tools
     }
 
     private func draw(reference: String?, referenceAllowed: Bool) {
@@ -1760,10 +1877,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         m.addItem(dask)
         m.addItem(decor)
         m.addItem(.separator())
-        let mode = item(s.kidMode ? "🖥️ 컴퓨터 조작 켜기 (보호자 확인)…" : "✅ 컴퓨터 조작 켜짐 — 끄기", #selector(menuMode))
-        m.addItem(mode)
-        m.addItem(lanMenu())
-        m.addItem(item("🔌 AI 연결하기", #selector(menuConnectAI)))
+        if let ad = Adapter.active {
+            m.addItem(NSMenuItem(title: "🖥️ 컴퓨터 조작은 Claude에서만 돼", action: nil, keyEquivalent: ""))
+            m.addItem(lanMenu())
+            m.addItem(NSMenuItem(title: "✅ \(ad.name) 연결됨", action: nil, keyEquivalent: ""))
+            m.addItem(item("Claude로 돌아가기", #selector(menuBackToClaude)))
+        } else {
+            let mode = item(s.kidMode ? "🖥️ 컴퓨터 조작 켜기 (보호자 확인)…" : "✅ 컴퓨터 조작 켜짐 — 끄기", #selector(menuMode))
+            m.addItem(mode)
+            m.addItem(lanMenu())
+            m.addItem(item("🔌 AI 연결하기", #selector(menuConnectAI)))
+        }
         m.addItem(item("업데이트 확인 (v\(Updater.current))", #selector(menuCheckUpdate)))
         m.addItem(item("이름 바꾸기…", #selector(menuRename)))
         m.addItem(item("알부터 다시 시작…", #selector(menuReset)))

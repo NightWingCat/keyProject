@@ -312,7 +312,7 @@ final class ChatPanel: NSObject, NSTextFieldDelegate {
 
     /// AI connection card: [primary] [나중에] [다시 확인]. `details` (commands, error text) only as a tooltip.
     func showConnect(_ text: String, primary: String, details: String?) {
-        showCard(text, primary, "나중에", "다시 확인", details: details)
+        showCard(text, primary, "나중에", "다시 확인", details: details, link: "다른 AI를 쓰고 있다면?")
     }
 
     /// A 2–3 button choice card (index 0, 1, 2 → onChoice). `details` only as a tooltip.
