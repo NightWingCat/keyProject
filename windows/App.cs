@@ -1143,7 +1143,7 @@ public sealed class App : ApplicationContext
     bool ParentGate(string why)
     {
         int a = Rng.Next(12, 20), b = Rng.Next(3, 10);
-        string answer = Prompt.Ask("보호자 확인", $"{why}\n\n{a} × {b} = ?", "");
+        string answer = Prompt.Ask("보호자 확인", why + "\n\n아래 문제의 답을 입력해 주세요.", "", question: $"{a} × {b} = ?");
         if (answer == null) return false;
         if (!int.TryParse(answer.Trim(), out int got) || got != a * b)
         {
@@ -1607,19 +1607,41 @@ public sealed class App : ApplicationContext
 /// Tiny text-input dialog.
 static class Prompt
 {
-    public static string Ask(string title, string message, string value)
+    /// Text height at 96 DPI for a label `width` wide (the form scales everything for the real DPI afterwards).
+    static int TextHeight(string text, Font font, int width) =>
+        TextRenderer.MeasureText(text ?? "", font, new Size(width, int.MaxValue), TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl).Height + 6;
+
+    /// `question` (e.g. the parent-gate sum) is shown on its own line, big and bold, under the message.
+    public static string Ask(string title, string message, string value, string question = null)
     {
+        const int W = 360, pad = 14, inner = W - 2 * pad;
+        var font = new Font("Malgun Gothic", 10f);
+        var qfont = new Font("Malgun Gothic", 16f, FontStyle.Bold);
+        int y = 12;
+        var label = new Label { Text = message, Left = pad, Top = y, Width = inner, Font = font };
+        label.Height = TextHeight(message, font, inner);
+        y += label.Height + 6;
+        Label q = null;
+        if (!string.IsNullOrEmpty(question))
+        {
+            q = new Label { Text = question, Left = pad, Top = y, Width = inner, Font = qfont, ForeColor = Color.FromArgb(0x1F, 0x4E, 0x9A) };
+            q.Height = TextHeight(question, qfont, inner);
+            y += q.Height + 6;
+        }
+        var box = new TextBox { Text = value, Left = pad, Top = y, Width = inner, Font = font };
+        y += 34;
+        var ok = new Button { Text = "확인", DialogResult = DialogResult.OK, Left = W - pad - 76 - 8 - 76, Top = y, Width = 76, Height = 30, Font = font };
+        var cancel = new Button { Text = "취소", DialogResult = DialogResult.Cancel, Left = W - pad - 76, Top = y, Width = 76, Height = 30, Font = font };
+        y += 30 + 12;
         using var f = new Form
         {
             Text = title, FormBorderStyle = FormBorderStyle.FixedDialog, StartPosition = FormStartPosition.CenterScreen,
             MinimizeBox = false, MaximizeBox = false, TopMost = true, AutoScaleMode = AutoScaleMode.Dpi,
-            AutoScaleDimensions = new SizeF(96, 96), ClientSize = new Size(360, 170), Font = new Font("Malgun Gothic", 10f),
+            AutoScaleDimensions = new SizeF(96, 96), ClientSize = new Size(W, y), Font = font,
         };
-        var label = new Label { Text = message, Left = 14, Top = 12, Width = 332, Height = 80 };
-        var box = new TextBox { Text = value, Left = 14, Top = 96, Width = 332 };
-        var ok = new Button { Text = "확인", DialogResult = DialogResult.OK, Left = 186, Top = 130, Width = 76 };
-        var cancel = new Button { Text = "취소", DialogResult = DialogResult.Cancel, Left = 270, Top = 130, Width = 76 };
-        f.Controls.AddRange(new Control[] { label, box, ok, cancel });
+        f.Controls.Add(label);
+        if (q != null) f.Controls.Add(q);
+        f.Controls.AddRange(new Control[] { box, ok, cancel });
         f.AcceptButton = ok; f.CancelButton = cancel;
         f.Shown += (_, _) => box.Focus();
         return Native.Modal(f) == DialogResult.OK ? box.Text : null;
@@ -1633,10 +1655,13 @@ static class Prompt
             MinimizeBox = false, MaximizeBox = false, TopMost = true, AutoScaleMode = AutoScaleMode.Dpi,
             AutoScaleDimensions = new SizeF(96, 96), ClientSize = new Size(420, 320), Font = new Font("Malgun Gothic", 10f),
         };
-        var label = new Label { Text = message, Left = 14, Top = 12, Width = 392, Height = 60 };
-        var box = new TextBox { Text = value, Left = 14, Top = 76, Width = 392, Height = 196, Multiline = true, ScrollBars = ScrollBars.Vertical, AcceptsReturn = true };
-        var ok = new Button { Text = "보내기", DialogResult = DialogResult.OK, Left = 246, Top = 282, Width = 76 };
-        var cancel = new Button { Text = "취소", DialogResult = DialogResult.Cancel, Left = 330, Top = 282, Width = 76 };
+        int lh = TextHeight(message, f.Font, 392);
+        var label = new Label { Text = message, Left = 14, Top = 12, Width = 392, Height = lh };
+        int top = 12 + lh + 4;
+        f.ClientSize = new Size(420, top + 196 + 50);
+        var box = new TextBox { Text = value, Left = 14, Top = top, Width = 392, Height = 196, Multiline = true, ScrollBars = ScrollBars.Vertical, AcceptsReturn = true };
+        var ok = new Button { Text = "보내기", DialogResult = DialogResult.OK, Left = 246, Top = top + 206, Width = 76, Height = 30 };
+        var cancel = new Button { Text = "취소", DialogResult = DialogResult.Cancel, Left = 330, Top = top + 206, Width = 76, Height = 30 };
         f.Controls.AddRange(new Control[] { label, box, ok, cancel });
         f.CancelButton = cancel;
         f.Shown += (_, _) => box.Focus();

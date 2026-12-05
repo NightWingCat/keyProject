@@ -1058,8 +1058,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSApp.activate(ignoringOtherApps: true)
         let a = Int.random(in: 12...19), b = Int.random(in: 3...9)
         let alert = NSAlert()
-        alert.messageText = "보호자 확인"
-        alert.informativeText = "\(why)\n\n\(a) × \(b) = ?"
+        alert.messageText = "보호자 확인: \(a) × \(b) = ?"     // the sum in the big bold title line
+        alert.informativeText = "\(why)\n\n위 문제의 답을 입력해 주세요."
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 120, height: 24))
         alert.accessoryView = field
         alert.addButton(withTitle: "확인")
