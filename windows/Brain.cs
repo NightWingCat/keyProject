@@ -40,7 +40,10 @@ public sealed class Brain
 
     public void Send(string text)
     {
-        if (Adapter.Active is AdapterConfig ad) { SendViaAdapter(ad, text); return; }
+        var past = ChatLog.Recent(20);          // remembered turns, before this one
+        ChatLog.Add(true, text);
+        memoryForStart = past;
+        if (Adapter.Active is AdapterConfig ad) { SendViaAdapter(ad, text, past); return; }
         if (proc == null || proc.HasExited)
         {
             try { Start(); }
@@ -108,9 +111,10 @@ public sealed class Brain
     Process adapterProc;
     readonly List<(string role, string content)> adapterHistory = new();
 
-    void SendViaAdapter(AdapterConfig ad, string text)
+    void SendViaAdapter(AdapterConfig ad, string text, List<ChatEntry> past)
     {
         Busy = true;
+        if (adapterHistory.Count == 0) adapterHistory.AddRange(ChatLog.Messages(past));   // remembers across restarts
         adapterHistory.Add(("user", $"[지금 시각: {Companion.TimeNote()}]\n{text}"));
         if (adapterHistory.Count > 30) adapterHistory.RemoveRange(0, adapterHistory.Count - 30);
         string system = SystemPrompt() + $"\n\n[연결 방식] 지금은 {ad.Name}로 대화 중이라 도구를 쓸 수 없어. 명령 실행·앱 조작·파일 작업은 할 수 없다고 솔직히 말하고, 말로만 도와줘.";
@@ -199,6 +203,11 @@ public sealed class Brain
 
     // MARK: Prompts
 
+    /// Recent remembered turns for a Claude that starts without a session to resume.
+    List<ChatEntry> memoryForStart = new();
+    string MemoryNote() => Store.Shared.State.SessionId != null ? ""
+        : ChatLog.MemoryNote(memoryForStart, Companion.Friend, Store.Shared.State.KidMode ? null : ChatLog.FilePath);
+
     static string SystemPrompt() => Store.Shared.State.KidMode ? KidPrompt() : ParentPrompt();
 
     static string KidPrompt()
@@ -271,7 +280,7 @@ public sealed class Brain
         {
             "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
             "--permission-prompt-tool", "stdio",
-            "--append-system-prompt", viaCmd ? SystemPrompt().Replace("\r", "").Replace("\n", " ") : SystemPrompt(),
+            "--append-system-prompt", viaCmd ? (SystemPrompt() + MemoryNote()).Replace("\r", "").Replace("\n", " ") : SystemPrompt() + MemoryNote(),
         };
         if (Store.Shared.State.KidMode) { args.Add("--tools"); args.Add(""); }   // kid mode: conversation only
         else

@@ -18,6 +18,12 @@ public sealed class FriendDino : Form
     public Func<FriendDino, ContextMenuStrip> MenuFor;
     public Action<FriendDino> Clicked;
     public Func<string> Activity = () => "normal";
+    public Action<FriendDino> Moved;
+    /// Put somewhere by the user (dragged): stays there.
+    public bool Pinned { get; private set; }
+    public double[] Spot => new[] { x, y };
+    bool Still => Pinned || Store.Shared.State.StayPut;
+    Point? dragStart; double dragX, dragY; bool dragged;
 
     SharedLook look;
     readonly Func<Rectangle> target;
@@ -32,16 +38,29 @@ public sealed class FriendDino : Form
     bool facingRight = true;
     Action leaving;
 
-    public FriendDino(string id, string name, SharedLook look, bool online, Func<Rectangle> target)
+    public FriendDino(string id, string name, SharedLook look, bool online, Func<Rectangle> target, double[] spot = null)
     {
         Id = id; FriendName = name; this.look = look; Online = online; this.target = target;
         double k = DeviceDpi / 96.0;
         size = (int)(60 * k); w = (int)(220 * k); h = size + (int)(84 * k);
         var tr = target();
         var wa = Screen.FromRectangle(tr).WorkingArea;
-        bool fromLeft = tr.X + tr.Width / 2 > wa.X + wa.Width / 2;
-        x = fromLeft ? wa.Left - size : wa.Right;          // walk in from the near edge
-        y = tr.Bottom - size;
+        if (spot is { Length: 2 } && Screen.AllScreens.Any(sc => sc.Bounds.Contains((int)spot[0] + size / 2, (int)spot[1] + size / 2)))
+        {
+            x = spot[0]; y = spot[1]; Pinned = true;                    // where the user left it
+        }
+        else if (Store.Shared.State.StayPut)
+        {
+            bool right = tr.Right + 10 + size <= wa.Right;             // appear right beside my dino
+            x = Math.Clamp(right ? tr.Right + 4.0 : tr.X - size - 4.0, wa.Left, wa.Right - size);
+            y = tr.Bottom - size;
+        }
+        else
+        {
+            bool fromLeft = tr.X + tr.Width / 2 > wa.X + wa.Width / 2;
+            x = fromLeft ? wa.Left - size : wa.Right;          // walk in from the near edge
+            y = tr.Bottom - size;
+        }
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
         TopMost = true;
@@ -52,10 +71,27 @@ public sealed class FriendDino : Form
         pic.SizeMode = PictureBoxSizeMode.StretchImage;
         pic.Bounds = new Rectangle((w - size) / 2, h - size, size, size);
         pic.BackColor = Key;
+        pic.MouseDown += (_, e) =>
+        {
+            if (e.Button != MouseButtons.Left) return;
+            dragStart = Cursor.Position; dragX = x; dragY = y; dragged = false;
+        };
+        pic.MouseMove += (_, e) =>                          // pick the friend dino up and move it, like mine
+        {
+            if (dragStart is not Point st || e.Button != MouseButtons.Left) return;
+            var p = Cursor.Position;
+            if (Math.Abs(p.X - st.X) + Math.Abs(p.Y - st.Y) > 4) dragged = true;
+            if (!dragged) return;
+            x = dragX + p.X - st.X; y = dragY + p.Y - st.Y;
+            Pinned = true;
+            Place(0);
+        };
         pic.MouseUp += (_, e) =>
         {
-            if (e.Button == MouseButtons.Right) MenuFor?.Invoke(this)?.Show(Cursor.Position);
-            else if (e.Button == MouseButtons.Left) Clicked?.Invoke(this);
+            if (e.Button == MouseButtons.Right) { MenuFor?.Invoke(this)?.Show(Cursor.Position); return; }
+            if (e.Button != MouseButtons.Left || dragStart == null) return;
+            dragStart = null;
+            if (dragged) Moved?.Invoke(this); else Clicked?.Invoke(this);
         };
         tag.AutoSize = false;
         tag.TextAlign = ContentAlignment.MiddleCenter;
@@ -133,6 +169,11 @@ public sealed class FriendDino : Form
             walking = true;
             if (x < wa.Left - size - 10 || x > wa.Right + 10) { var d = leaving; leaving = null; timer.Stop(); Close(); Dispose(); d(); return; }
         }
+        else if (Still)                                         // stays put: only turns and hops in place
+        {
+            facingRight = tr.X + tr.Width / 2 > x + size / 2;
+            if (t < hopUntil) hop = (int)(Math.Abs(Math.Sin(t * 7)) * 9 * k);
+        }
         else if (Online)
         {
             if (t >= nextGoal)                                  // pick a new spot near my dino
@@ -157,7 +198,7 @@ public sealed class FriendDino : Form
             double g = Math.Clamp(tr.X - size - 4, wa.Left, wa.Right - size);
             if (Math.Abs(g - x) > 2) { x += Math.Sign(g - x) * Math.Min(50 * k * dt, Math.Abs(g - x)); facingRight = g > x; walking = true; }
         }
-        y += (tr.Bottom - size - y) * 0.15;                    // floor or desktop rule: follow my dino's height
+        if (!Still && leaving == null) y += (tr.Bottom - size - y) * 0.15;   // floor or desktop rule: follow my dino's height
         bool asleep = !Online && !walking && leaving == null;
         Opacity = asleep ? 0.6 : 1;
         zzz.Visible = asleep;

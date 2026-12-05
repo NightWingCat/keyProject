@@ -32,14 +32,29 @@ final class FriendDino {
     var menu: ((FriendDino) -> NSMenu)?
     var onClick: ((FriendDino) -> Void)?
     var activity: () -> String = { "normal" }
+    var onMoved: ((FriendDino) -> Void)?
+    /// Put somewhere by the user (dragged): stays there.
+    private(set) var pinned = false
+    var spot: [Double] { [Double(x), Double(y)] }
+    private var still: Bool { pinned || Store.shared.state.stayPut }
 
-    init(id: String, name: String, look: SharedLook, online: Bool, target: @escaping () -> NSRect) {
+    init(id: String, name: String, look: SharedLook, online: Bool, spot: [Double]? = nil, target: @escaping () -> NSRect) {
         self.id = id; self.name = name; self.look = look; self.online = online; self.target = target
         let tr = target()
         let screen = NSScreen.screens.first { $0.frame.intersects(tr) } ?? NSScreen.main!
-        let fromLeft = tr.midX > screen.visibleFrame.midX
-        x = fromLeft ? screen.visibleFrame.minX - size : screen.visibleFrame.maxX     // walk in from the near edge
-        y = tr.minY
+        let vf = screen.visibleFrame
+        if let spot, spot.count == 2, NSScreen.screens.contains(where: { $0.frame.contains(NSPoint(x: spot[0] + 30, y: spot[1] + 10)) }) {
+            x = CGFloat(spot[0]); y = CGFloat(spot[1]); pinned = true                  // where the user left it
+        } else if Store.shared.state.stayPut {
+            let right = tr.maxX + 10 + size <= vf.maxX                                  // appear right beside my dino
+            x = right ? tr.maxX - 20 : tr.minX - size + 20
+            x = min(max(x, vf.minX), vf.maxX - size)
+            y = tr.minY
+        } else {
+            let fromLeft = tr.midX > vf.midX
+            x = fromLeft ? vf.minX - size : vf.maxX     // walk in from the near edge
+            y = tr.minY
+        }
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: w, height: h), styleMask: .borderless, backing: .buffered, defer: false)
         window.isOpaque = false
         window.backgroundColor = .clear
@@ -119,6 +134,9 @@ final class FriendDino {
             facingRight = dir > 0
             walking = true
             if x < vf.minX - size - 10 || x > vf.maxX + 10 { leaving = nil; close(); done(); return }
+        } else if still {                                       // stays put: only turns and hops in place
+            facingRight = tr.midX > x + size / 2
+            if t < hopUntil { hop = CGFloat(abs(sin(t * 7))) * 9 }
         } else if online {
             if t >= nextGoal {                                  // pick a new spot near my dino
                 let side: CGFloat = Bool.random() ? -1 : 1
@@ -137,7 +155,7 @@ final class FriendDino {
             let g = min(max(tr.minX - size - 4, vf.minX), vf.maxX - size)
             if abs(g - x) > 2 { x += (g > x ? 1 : -1) * min(50 * CGFloat(dt), abs(g - x)); facingRight = g > x; walking = true }
         }
-        y += (tr.minY - y) * 0.15                               // floor or desktop rule: follow my dino's height
+        if !still && leaving == nil { y += (tr.minY - y) * 0.15 }   // floor or desktop rule: follow my dino's height
         let asleep = !online && !walking && leaving == nil
         window.alphaValue = asleep ? 0.6 : 1
         zzz.isHidden = !asleep
@@ -149,9 +167,24 @@ final class FriendDino {
 
     private final class ClickView: NSView {
         weak var owner: FriendDino?
+        private var start: NSPoint?, from = NSPoint.zero, dragged = false
         override func mouseDown(with e: NSEvent) {
             guard let o = owner, o.imageView.frame.contains(convert(e.locationInWindow, from: nil)) else { return }
-            o.onClick?(o)
+            start = NSEvent.mouseLocation; from = NSPoint(x: o.x, y: o.y); dragged = false
+        }
+        override func mouseDragged(with e: NSEvent) {       // pick the friend dino up and move it, like mine
+            guard let o = owner, let start else { return }
+            let p = NSEvent.mouseLocation
+            if hypot(p.x - start.x, p.y - start.y) > 3 { dragged = true }
+            guard dragged else { return }
+            o.x = from.x + p.x - start.x; o.y = from.y + p.y - start.y
+            o.pinned = true
+            o.place(hop: 0)
+        }
+        override func mouseUp(with e: NSEvent) {
+            guard let o = owner, start != nil else { return }
+            start = nil
+            if dragged { o.onMoved?(o) } else { o.onClick?(o) }
         }
         override func rightMouseDown(with e: NSEvent) {
             guard let o = owner, let m = o.menu?(o) else { return }

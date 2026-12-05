@@ -30,7 +30,10 @@ final class Brain {
     // MARK: Public
 
     func send(_ text: String) {
-        if let ad = Adapter.active { sendViaAdapter(ad, text); return }
+        let past = ChatLog.recent(20)           // remembered turns, before this one
+        ChatLog.add(user: true, text)
+        memoryForStart = past
+        if let ad = Adapter.active { sendViaAdapter(ad, text, past: past); return }
         if proc?.isRunning != true {
             do { try start() } catch {
                 onEvent?(.failed(error.localizedDescription)); return
@@ -87,8 +90,9 @@ final class Brain {
     private var adapterProc: Process?
     private var adapterHistory: [[String: String]] = []
 
-    private func sendViaAdapter(_ ad: AdapterConfig, _ text: String) {
+    private func sendViaAdapter(_ ad: AdapterConfig, _ text: String, past: [ChatEntry]) {
         busy = true
+        if adapterHistory.isEmpty { adapterHistory = ChatLog.messages(past) }   // remembers across restarts
         adapterHistory.append(["role": "user", "content": "[지금 시각: \(Companion.timeNote())]\n\(text)"])
         if adapterHistory.count > 30 { adapterHistory.removeFirst(adapterHistory.count - 30) }
         let system = systemPrompt() + "\n\n[연결 방식] 지금은 \(ad.name)로 대화 중이라 도구를 쓸 수 없어. 명령 실행·앱 조작·파일 작업은 할 수 없다고 솔직히 말하고, 말로만 도와줘."
@@ -128,6 +132,14 @@ final class Brain {
         let path = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return path.isEmpty ? nil : path
+    }
+
+    /// Recent remembered turns for a Claude that starts without a session to resume.
+    private var memoryForStart: [ChatEntry] = []
+    private func memoryNote() -> String {
+        guard Store.shared.state.sessionId == nil else { return "" }
+        return ChatLog.memoryNote(memoryForStart, friend: Companion.friend,
+                                  filePath: Store.shared.state.kidMode ? nil : ChatLog.file.path)
     }
 
     private func systemPrompt() -> String {
@@ -201,7 +213,7 @@ final class Brain {
                     "--output-format", "stream-json",
                     "--verbose",
                     "--permission-prompt-tool", "stdio",
-                    "--append-system-prompt", systemPrompt()]
+                    "--append-system-prompt", systemPrompt() + memoryNote()]
         if Store.shared.state.kidMode {
             args += ["--tools", ""]          // kid mode: conversation only, no computer control
         } else {

@@ -44,6 +44,9 @@ public sealed class PetState
     // external AI adapter (Claude stays the default)
     public string AdapterHash { get; set; }              // SHA-256 of the adapter.json the user approved
     public string AdapterName { get; set; }
+    public bool NameAsked { get; set; }
+    public bool StayPut { get; set; } = true;  // dinos stay where they are unless told to move (come here, feed, play…)
+    public Dictionary<string, double[]> LanFriendSpots { get; set; } = new();   // where I put each friend dino (x, y)        // asked for the friend's name once; skipping it doesn't bring the question back
     public string Activity { get; set; } = "normal";     // "calm" | "normal" | "lively"
     public PersonalityState Personality { get; set; } = new();
 }
@@ -80,8 +83,34 @@ public sealed class Store
               ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "DinoPet");
         Directory.CreateDirectory(Dir);
         file = Path.Combine(Dir, "state.json");
-        try { State = JsonSerializer.Deserialize<PetState>(File.ReadAllText(file), Opts) ?? new PetState(); }
-        catch { State = new PetState(); }
+        State = Load(Dir, file);
+    }
+
+    /// state.json → last good copy (state.bak.json) → new pet. A file that can't be read is never overwritten:
+    /// it is kept as state.broken-<time>.json first. Every good read refreshes state.bak.json.
+    public static PetState Load(string dir, string file)
+    {
+        string bak = Path.Combine(dir, "state.bak.json");
+        static PetState Read(string f)
+        {
+            try { return File.Exists(f) ? JsonSerializer.Deserialize<PetState>(File.ReadAllText(f), Opts) : null; }
+            catch { return null; }
+        }
+        static PetState Fix(PetState s)
+        {
+            if (s.BornAt != null) s.Hatched = true;              // hatched once = hatched for good
+            if (s.FriendName != null) s.NameAsked = true;
+            return s;
+        }
+        var st = Read(file);
+        if (st != null)
+        {
+            try { File.Copy(file, bak, true); } catch { }
+            return Fix(st);
+        }
+        if (File.Exists(file))
+            try { File.Copy(file, Path.Combine(dir, $"state.broken-{DateTime.Now:yyyyMMdd-HHmmss}.json"), true); } catch { }
+        return Fix(Read(bak) ?? new PetState());
     }
 
     /// Change the state and save it.

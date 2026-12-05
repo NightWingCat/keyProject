@@ -224,6 +224,46 @@ static class SelfTest
             Check("adapter: missing command explained", Adapter.RunSync(new AdapterConfig("x", @"C:\nonexistent\ai.exe", new List<string>(), false), pingReq).Error != null);
             var ap = Adapter.Prompt(@"C:\A\DinoPet.exe", @"C:\S", @"C:\S\adapter");
             Check("adapter: prompt has real paths, spec and check command", ap.Contains(@"C:\S\adapter") && ap.Contains("\"C:\\A\\DinoPet.exe\" --check-adapter") && !ap.Contains("--check-adapter \"") && ap.Contains("\"wantJson\"") && ap.Contains("API 키") && ap.Contains("powershell.exe"));
+            // v1.3.0: state file safety, name once, chat memory, update progress and rate limit
+            {
+                string d = Path.Combine(Path.GetTempPath(), "dinopet-store-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(d);
+                string f = Path.Combine(d, "state.json");
+                File.WriteAllText(f, "{\"hatched\":true,\"bornAt\":\"2026-01-01T00:00:00Z\",\"friendName\":\"민수\"}");
+                var first = Store.Load(d, f);
+                Check("store: a good read keeps a last-good copy", first.Hatched && File.Exists(Path.Combine(d, "state.bak.json")));
+                File.WriteAllText(f, "{ broken");
+                var again = Store.Load(d, f);
+                Check("store: unreadable state.json falls back to the last good copy (still hatched)", again.Hatched && again.FriendName == "민수");
+                Check("store: unreadable state.json is kept aside, not overwritten", Directory.GetFiles(d, "state.broken-*.json").Length == 1);
+                File.WriteAllText(f, "{\"hatched\":false,\"bornAt\":\"2026-01-01T00:00:00Z\",\"friendName\":\"지우\"}");
+                var old = Store.Load(d, f);
+                Check("store: born once = hatched for good; a known name counts as asked", old.Hatched && old.NameAsked);
+                File.WriteAllText(f, "{}");
+                Check("store: a new pet has not been asked its friend's name yet", !Store.Load(d, f).NameAsked);
+                Check("store: dinos stay put unless told to move (default, also for older state files)", Store.Load(d, f).StayPut && old.StayPut && Store.Load(d, f).LanFriendSpots.Count == 0);
+                try { Directory.Delete(d, true); } catch { }
+            }
+            ChatLog.Clear();
+            for (int i = 1; i <= 305; i++) ChatLog.Add(i % 2 == 1, "말 " + i);
+            var mem = ChatLog.Recent(4);
+            Check("chat memory: keeps the last 300 turns in order", ChatLog.All().Count == 300 && ChatLog.All()[0].t == "말 6" && mem[^1].t == "말 305");
+            Check("chat memory: external AI gets them as earlier messages", string.Join(",", ChatLog.Messages(mem).Select(m => m.role)) == "assistant,user,assistant,user");
+            string note = ChatLog.MemoryNote(mem, "민수", @"C:\S\chatlog.json");
+            Check("chat memory: Claude's note has the turns and where to find older ones", note.Contains("민수: 말 305") && note.Contains("디노: 말 304") && note.Contains(@"C:\S\chatlog.json"));
+            Check("chat memory: nothing remembered = no note", ChatLog.MemoryNote(new List<ChatEntry>(), "x", null) == "");
+            ChatLog.Clear();
+            Check("chat memory: forget clears it", ChatLog.All().Count == 0);
+            Check("update: GitHub 403/429 is 'try again later', not a network problem",
+                  Updater.HttpFailure(403).Item1 == Updater.Failure.RateLimited && Updater.HttpFailure(429).Item1 == Updater.Failure.RateLimited
+                  && Updater.HttpFailure(500).Item1 == Updater.Failure.Network && Updater.Message(Updater.Failure.RateLimited, "HTTP 403").Item1.Contains("잠시 후 다시 시도해 줘"));
+            {
+                var ov = new List<double>();
+                foreach (Updater.Step s in Enum.GetValues(typeof(Updater.Step))) { ov.Add(Updater.Overall(s, 0)); ov.Add(Updater.Overall(s, 0.5)); ov.Add(Updater.Overall(s, 1)); }
+                bool up = true; for (int i = 1; i < ov.Count; i++) up &= ov[i - 1] <= ov[i] + 1e-9;
+                Check("update: progress only goes up and ends at 100%", up && ov[0] == 0 && Math.Abs(ov[^1] - 1) < 1e-9);
+            }
+            Check("update: step list marks done/current steps", UpdateProgressForm.ListText(Updater.Step.Verify).StartsWith("✅ 1.") && UpdateProgressForm.ListText(Updater.Step.Verify).Contains("▶ 2."));
             Check("adapter: custom state folder goes into the check command", Adapter.Prompt(@"C:\A\DinoPet.exe", @"C:\S", @"C:\S\adapter", customState: true).Contains("\"C:\\A\\DinoPet.exe\" --check-adapter \"C:\\S\""));
         }
 

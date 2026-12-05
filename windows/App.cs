@@ -61,8 +61,10 @@ public sealed class App : ApplicationContext
             pet.Emote = Emote.None;
             chat.Append(ChatForm.Role.System, "새 대화를 시작했어.");
         };
+        RestoreTranscript();
         chat.OnChatClosed = () =>
         {
+            askingName = false;                // closed without a name = skipped; not asked again
             pet.Leash = null;
             if (Personality.State.TurnsSinceTune >= 4) RunTune();
         };
@@ -130,7 +132,7 @@ public sealed class App : ApplicationContext
         }
         PetForm.After(1500, () =>
         {
-            if (store.State.FriendName == null) pet.Say("안녕! 나를 눌러서 네 이름을 알려 줄래? 🦖", 6, speak: false);
+            if (store.State.FriendName == null && !store.State.NameAsked) pet.Say("안녕! 나를 눌러서 네 이름을 알려 줄래? 🦖", 6, speak: false);
             else
             {
                 pet.Say(Companion.Greeting(), 6, speak: !Companion.IsBedtime);
@@ -205,6 +207,15 @@ public sealed class App : ApplicationContext
         else OpenChat();
     }
 
+    /// The only way the name question comes back after it was skipped: the user asks for it.
+    void TellName()
+    {
+        store.Update(s => s.NameAsked = true);
+        OpenChat();
+        askingName = true;                     // the old name stays until a new one is given
+        DinoSays("네 이름을 알려 줘! 내가 기억해 둘게.");
+    }
+
     void OpenChat()
     {
         if (!store.State.Hatched) { pet.Say("아직 알 속이에요… 톡톡 두드려 주세요!"); return; }
@@ -213,14 +224,14 @@ public sealed class App : ApplicationContext
         pet.Bubble.Hide();
         chat.RefreshHeader();
         chat.OpenNear(pet.SpriteRect);
-        if (store.State.FriendName == null)
+        if (store.State.FriendName == null && !store.State.NameAsked)
         {
-            if (!askingName)
-            {
-                askingName = true;
-                DinoSays($"안녕! 나는 {store.State.Name}야. 알에서 막 나왔어! 너는 이름이 뭐야?");
-            }
+            // asked once only: closing the chat or pressing a button skips it for good
+            askingName = true;
+            store.Update(s => s.NameAsked = true);
+            DinoSays($"안녕! 나는 {store.State.Name}야. 알에서 막 나왔어! 너는 이름이 뭐야? (말하기 싫으면 그냥 넘어가도 돼)");
         }
+        else if (askingName) { }
         else if (aiStatus != AIStatus.Ok && !connectCard) EnsureAI(true, GreetIfEmpty);
         else GreetIfEmpty();
     }
@@ -286,7 +297,7 @@ public sealed class App : ApplicationContext
 
     void Chip(int i)
     {
-        if (askingName) { DinoSays("먼저 네 이름을 알려 줘!"); return; }
+        askingName = false;                    // a button instead of a name = skipped
         if (i == 3) { Feed(); return; }
         string[] prompts =
         {
@@ -306,6 +317,7 @@ public sealed class App : ApplicationContext
         {
             case Brain.Text t:
                 recentLines.Add("디노: " + Trunc(t.Value, 200));
+                ChatLog.Add(false, t.Value);
                 chat.Append(ChatForm.Role.Dino, t.Value);
                 pet.TalkingUntil = DateTime.Now.AddSeconds(Math.Min(4, 0.8 + t.Value.Length / 40.0));
                 Speaker.Speak(t.Value);
@@ -442,8 +454,9 @@ public sealed class App : ApplicationContext
             string name = FriendName(id, "친구");
             bool online = lan?.Find(id) != null;
             if (friendDinos.TryGetValue(id, out var d)) { d.SetState(name, LookOf(id), online); continue; }
-            d = new FriendDino(id, name, LookOf(id), online, () => pet.SpriteRect)
+            d = new FriendDino(id, name, LookOf(id), online, () => pet.SpriteRect, store.State.LanFriendSpots.GetValueOrDefault(id))
             {
+                Moved = f => store.Update(x => x.LanFriendSpots[f.Id] = f.Spot),
                 Activity = () => store.State.Activity,
                 MenuFor = f => FriendMenu(f.Id),
                 Clicked = f => MessageFriend(f.Id),
@@ -850,8 +863,11 @@ public sealed class App : ApplicationContext
         if (store.State.KidMode && !ParentGate("앱을 업데이트하려면 보호자 확인이 필요해요.")) return;
         updating = true;
         pet.Say("새 옷 갈아입는 중… 금방 돌아올게! 🦖", 6, speak: false);
-        var (fail, detail) = await Updater.Install(rel);
-        if (fail == Updater.Failure.None) { ExitThread(); return; }
+        var win = new UpdateProgressForm(rel.Version);
+        win.Show();
+        var (fail, detail) = await Updater.Install(rel, new Progress<(Updater.Step, double)>(p => win.SetStep(p.Item1, p.Item2)));
+        if (fail == Updater.Failure.None) { await Task.Delay(800); win.Close(); ExitThread(); return; }   // let the bar show it
+        win.Close();
         updating = false;
         UpdateAlert(Updater.Message(fail, detail));
     }
@@ -1451,11 +1467,13 @@ public sealed class App : ApplicationContext
         }
         m.Items.Add(voice);
         m.Items.Add(Item("효과음", () => store.Update(x => x.Sound = !x.Sound), s.Sound));
-        var act = new ToolStripMenuItem("활발함");
-        foreach (var (label, v) in new[] { ("차분하게", "calm"), ("보통", "normal"), ("신나게", "lively") })
+        var act = new ToolStripMenuItem("움직임");
+        act.DropDownItems.Add(Item("🧍 제자리에 가만히 (기본)", () => store.Update(x => x.StayPut = true), s.StayPut));
+        act.DropDownItems.Add(new ToolStripSeparator());
+        foreach (var (label, v) in new[] { ("차분하게 돌아다니기", "calm"), ("보통으로 돌아다니기", "normal"), ("신나게 돌아다니기", "lively") })
         {
             string val = v;
-            act.DropDownItems.Add(Item(label, () => store.Update(x => x.Activity = val), s.Activity == v));
+            act.DropDownItems.Add(Item(label, () => store.Update(x => { x.Activity = val; x.StayPut = false; }), !s.StayPut && s.Activity == v));
         }
         m.Items.Add(act);
         var move = new ToolStripMenuItem("이동 규칙");
@@ -1473,8 +1491,10 @@ public sealed class App : ApplicationContext
         persona.DropDownItems.Add(new ToolStripSeparator());
         persona.DropDownItems.Add(Item("지금 내 성격은?", WhoAmI));
         persona.DropDownItems.Add(Item("배운 것 초기화", ForgetLearned));
+        persona.DropDownItems.Add(Item("🧠 대화 기억 지우기…", ForgetChat));
         persona.DropDownItems.Add(Item("대화로 성격 배우기 (AI 사용량 조금)", () => store.Update(x => x.LearnPersonality = !x.LearnPersonality), s.LearnPersonality));
         m.Items.Add(persona);
+        if (s.Hatched) m.Items.Add(Item(s.FriendName == null ? "🙋 내 이름 알려 주기…" : "🙋 내 이름 바꾸기…", TellName));
         m.Items.Add(Item("🎨 외형 바꾸기…", DesignFromMenu));
         if (s.CustomLook != null) m.Items.Add(Item("🦖 공룡으로 되돌리기", BackToDino));
         m.Items.Add(Item("성장 장식 보이기 (목도리·날개·왕관)", () => { store.Update(x => x.ShowDecor = !x.ShowDecor); lan?.LookChanged(); }, s.ShowDecor));
@@ -1544,15 +1564,36 @@ public sealed class App : ApplicationContext
         pet.Say($"이제 내 이름은 {name}야!", 3);
     }
 
+    /// Show the last remembered turns when the app starts again.
+    void RestoreTranscript()
+    {
+        var past = ChatLog.Recent(12);
+        if (past.Count == 0 || !store.State.Hatched) return;
+        chat.Append(ChatForm.Role.System, "— 지난 대화 (다시 켜도 기억하고 있어) —");
+        foreach (var e in past) chat.Append(e.r == "user" ? ChatForm.Role.Me : ChatForm.Role.Dino, e.t);
+        chat.Append(ChatForm.Role.System, "— 여기까지 —");
+    }
+
+    void ForgetChat()
+    {
+        if (MessageBox.Show("디노가 지금까지 나눈 대화를 잊어요. 이름·우정·성격은 그대로예요.", "대화 기억을 지울까요?",
+                MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK) return;
+        ChatLog.Clear();
+        brain.Reset();
+        chat.ClearTranscript();
+        pet.Say("대화 기억을 지웠어. 새로 시작하자! 🦖", 4, speak: false);
+    }
+
     void ResetEgg()
     {
         var r = MessageBox.Show("공룡이 다시 알로 돌아가고 친구 이름, 우정, 대화 기록이 초기화돼요.", "알부터 다시 시작할까요?",
             MessageBoxButtons.OKCancel, MessageBoxIcon.Question);
         if (r != DialogResult.OK) return;
+        ChatLog.Clear();
         brain.Reset();
         chat.CloseChat();
         chat.ClearTranscript();
-        store.Update(s => { s.Hatched = false; s.BornAt = null; s.FriendName = null; s.Bond = 0; s.LastFedAt = null; });
+        store.Update(s => { s.Hatched = false; s.BornAt = null; s.FriendName = null; s.NameAsked = false; s.Bond = 0; s.LastFedAt = null; });
         askingName = false;
         pet.StayStill = false;
         pet.ResetToEgg();

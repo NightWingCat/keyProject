@@ -40,6 +40,9 @@ struct PetState: Codable {
     // external AI adapter (Claude stays the default)
     var adapterHash: String?      // SHA-256 of the adapter.json the user approved
     var adapterName: String?
+    var nameAsked = false
+    var stayPut = true            // dinos stay where they are unless told to move (come here, feed, play…)
+    var lanFriendSpots: [String: [Double]] = [:]   // where I put each friend dino (x, y)         // asked for the friend's name once; skipping it doesn't bring the question back
     var activity = "normal"   // "calm" | "normal" | "lively"
     var personality = PersonalityState()
 
@@ -84,6 +87,10 @@ struct PetState: Codable {
         lanPendingUnpair = (try? c.decodeIfPresent([LanPeerRecord].self, forKey: .lanPendingUnpair)) ?? d.lanPendingUnpair
         adapterHash = try c.decodeIfPresent(String.self, forKey: .adapterHash)
         adapterName = try c.decodeIfPresent(String.self, forKey: .adapterName)
+        nameAsked = try c.decodeIfPresent(Bool.self, forKey: .nameAsked) ?? (friendName != nil)
+        stayPut = try c.decodeIfPresent(Bool.self, forKey: .stayPut) ?? true
+        lanFriendSpots = (try? c.decodeIfPresent([String: [Double]].self, forKey: .lanFriendSpots)) ?? [:]
+        if bornAt != nil { hatched = true }            // hatched once = hatched for good
         activity = try c.decodeIfPresent(String.self, forKey: .activity) ?? d.activity
         personality = (try? c.decodeIfPresent(PersonalityState.self, forKey: .personality)) ?? d.personality
     }
@@ -105,12 +112,28 @@ final class Store {
         }
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         file = dir.appendingPathComponent("state.json")
-        if let data = try? Data(contentsOf: file),
-           let s = try? JSONDecoder.iso.decode(PetState.self, from: data) {
-            state = s
-        } else {
-            state = PetState()
+        state = Store.load(dir: dir, file: file)
+    }
+
+    /// state.json → last good copy (state.bak.json) → new pet. A file that can't be read is never overwritten:
+    /// it is kept as state.broken-<time>.json first. Every good read refreshes state.bak.json.
+    static func load(dir: URL, file: URL) -> PetState {
+        let fm = FileManager.default
+        let bak = dir.appendingPathComponent("state.bak.json")
+        func read(_ u: URL) -> PetState? {
+            guard let d = try? Data(contentsOf: u) else { return nil }
+            return try? JSONDecoder.iso.decode(PetState.self, from: d)
         }
+        if let s = read(file) {
+            try? fm.removeItem(at: bak)
+            try? fm.copyItem(at: file, to: bak)
+            return s
+        }
+        if fm.fileExists(atPath: file.path) {
+            let f = DateFormatter(); f.dateFormat = "yyyyMMdd-HHmmss"; f.locale = Locale(identifier: "en_US_POSIX")
+            try? fm.copyItem(at: file, to: dir.appendingPathComponent("state.broken-\(f.string(from: Date())).json"))
+        }
+        return read(bak) ?? PetState()
     }
 
     private func save() {

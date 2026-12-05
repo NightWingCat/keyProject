@@ -553,6 +553,13 @@ final class PetController: NSObject {
     }
 
     private func chooseActivity(vf: NSRect, s: CGFloat) {
+        if Store.shared.state.stayPut {           // stays put: only looks around where it is
+            if Double.random(in: 0...1) < 0.25 { setMode(.look) } else {
+                if Double.random(in: 0...1) < 0.3 { facingRight.toggle() }
+                setMode(.idle)
+            }
+            return
+        }
         //                walk run hop big spin look chase rest window-hop
         let table: [[Int]] = [[30, 3, 4, 2, 3, 25, 2, 31, 6],    // calm
                               [30, 15, 12, 8, 8, 12, 6, 9, 12],  // normal

@@ -406,6 +406,12 @@ public sealed class PetForm : Form
 
     void ChooseActivity(Rectangle wa, int s, double W)
     {
+        if (Store.Shared.State.StayPut)            // stays put: only looks around where it is
+        {
+            if (rng.NextDouble() < 0.25) SetMode(Mode.Look);
+            else { if (rng.NextDouble() < 0.3) facingRight = !facingRight; SetMode(Mode.Idle); }
+            return;
+        }
         int a = Activity;
         // weights:            walk run hop big spin look chase rest
         int[][] table =

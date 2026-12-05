@@ -212,6 +212,44 @@ if cli.contains("--selftest") {
     check("adapter: missing command explained", Adapter.runSync(AdapterConfig(name: "x", command: "/nonexistent/ai", args: [], supportsImages: false), request: pingReq).error != nil)
     let ap = Adapter.prompt(exe: "/A/DinoPet", stateDir: "/S", adapterDir: "/S/adapter")
     check("adapter: prompt has real paths, spec and check command", ap.contains("/S/adapter") && ap.contains("'/A/DinoPet' --check-adapter\n") && ap.contains("\"wantJson\"") && ap.contains("API 키"))
+    // v1.3.0: state file safety, name once, chat memory, update progress and rate limit
+    do {
+        let fm = FileManager.default
+        let d = fm.temporaryDirectory.appendingPathComponent("dinopet-store-\(UUID().uuidString)")
+        try? fm.createDirectory(at: d, withIntermediateDirectories: true)
+        let f = d.appendingPathComponent("state.json")
+        var good = PetState(); good.hatched = true; good.bornAt = Date(); good.friendName = "민수"
+        try? JSONEncoder.iso.encode(good).write(to: f)
+        let first = Store.load(dir: d, file: f)
+        check("store: a good read keeps a last-good copy", first.hatched && fm.fileExists(atPath: d.appendingPathComponent("state.bak.json").path))
+        try? Data("{ broken".utf8).write(to: f)
+        let again = Store.load(dir: d, file: f)
+        let kept = (try? fm.contentsOfDirectory(atPath: d.path))?.contains { $0.hasPrefix("state.broken-") } ?? false
+        check("store: unreadable state.json falls back to the last good copy (still hatched)", again.hatched && again.friendName == "민수")
+        check("store: unreadable state.json is kept aside, not overwritten", kept)
+        let old = try? JSONDecoder.iso.decode(PetState.self, from: Data(#"{"hatched":false,"bornAt":"2026-01-01T00:00:00Z","friendName":"지우"}"#.utf8))
+        check("store: born once = hatched for good; a known name counts as asked", old?.hatched == true && old?.nameAsked == true)
+        let fresh = try? JSONDecoder.iso.decode(PetState.self, from: Data("{}".utf8))
+        check("store: a new pet has not been asked its friend's name yet", fresh?.nameAsked == false)
+        check("store: dinos stay put unless told to move (default, also for older state files)", fresh?.stayPut == true && old?.stayPut == true && fresh?.lanFriendSpots.isEmpty == true)
+        try? fm.removeItem(at: d)
+    }
+    ChatLog.clear()
+    for i in 1...305 { ChatLog.add(user: i % 2 == 1, "말 \(i)") }
+    let mem = ChatLog.recent(4)
+    check("chat memory: keeps the last 300 turns in order", ChatLog.all().count == 300 && ChatLog.all().first?.t == "말 6" && mem.last?.t == "말 305")
+    check("chat memory: external AI gets them as earlier messages", ChatLog.messages(mem).map { $0["role"]! } == ["assistant", "user", "assistant", "user"])
+    let note = ChatLog.memoryNote(mem, friend: "민수", filePath: "/S/chatlog.json")
+    check("chat memory: Claude's note has the turns and where to find older ones", note.contains("민수: 말 305") && note.contains("디노: 말 304") && note.contains("/S/chatlog.json"))
+    check("chat memory: nothing remembered = no note", ChatLog.memoryNote([], friend: "x", filePath: nil).isEmpty)
+    ChatLog.clear()
+    check("chat memory: forget clears it", ChatLog.all().isEmpty)
+    if case .rateLimited = Updater.httpFailure(403, nil), case .rateLimited = Updater.httpFailure(429, nil), case .network = Updater.httpFailure(500, nil) {
+        check("update: GitHub 403/429 is 'try again later', not a network problem", Updater.message(.rateLimited("HTTP 403")).0.contains("잠시 후 다시 시도해 줘"))
+    } else { check("update: GitHub 403/429 is 'try again later', not a network problem", false) }
+    let ov = Updater.Step.allCases.flatMap { [$0.overall(0), $0.overall(0.5), $0.overall(1)] }
+    check("update: progress only goes up and ends at 100%", zip(ov, ov.dropFirst()).allSatisfy { $0 <= $1 + 1e-9 } && ov.first == 0 && abs((ov.last ?? 0) - 1) < 1e-9)
+    check("update: step list marks done/current steps", UpdateProgressWindow.listText(.verify).hasPrefix("✅ 1.") && UpdateProgressWindow.listText(.verify).contains("▶︎ 2."))
     check("adapter: custom state folder goes into the check command", Adapter.prompt(exe: "/A/DinoPet", stateDir: "/S", adapterDir: "/S/adapter", customState: true).contains("'/A/DinoPet' --check-adapter '/S'"))
 
     // updates
@@ -413,7 +451,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.pet.emote = .none
             self?.chat.append(role: .system, "새 대화를 시작했어.")
         }
+        restoreTranscript()
         chat.onClose = { [weak self] in
+            self?.askingName = false            // closed without a name = skipped; not asked again
             self?.pet.leash = nil
             if Personality.state.turnsSinceTune >= 4 { self?.runTune() }
         }
@@ -527,7 +567,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
             guard let self else { return }
-            if self.store.state.friendName == nil {
+            if self.store.state.friendName == nil && !self.store.state.nameAsked {
                 self.pet.say("안녕! 나를 눌러서 네 이름을 알려 줄래? 🦖", duration: 6, speak: false)
             } else {
                 self.pet.say(Companion.greeting(), duration: 6, speak: !Companion.isBedtime)
@@ -596,17 +636,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         else { openChat() }
     }
 
+    /// The only way the name question comes back after it was skipped: the user asks for it.
+    @objc private func menuTellName() {
+        store.state.nameAsked = true
+        openChat()
+        askingName = true                      // the old name stays until a new one is given
+        dinoSays("네 이름을 알려 줘! 내가 기억해 둘게.")
+    }
+
     func openChat() {
         guard store.state.hatched else { pet.say("아직 알 속이에요… 톡톡 두드려 주세요!"); return }
         pet.wake()
         pet.leash = pet.window.frame.origin      // keep playing, but near the chat
         pet.bubble.orderOut(nil)
         chat.open(near: pet.spriteRect)
-        if store.state.friendName == nil {
-            if !askingName {
-                askingName = true
-                dinoSays("안녕! 나는 \(store.state.name)야. 알에서 막 나왔어! 너는 이름이 뭐야?")
-            }
+        if store.state.friendName == nil && !store.state.nameAsked {
+            // asked once only: closing the chat or pressing a button skips it for good
+            askingName = true
+            store.state.nameAsked = true
+            dinoSays("안녕! 나는 \(store.state.name)야. 알에서 막 나왔어! 너는 이름이 뭐야? (말하기 싫으면 그냥 넘어가도 돼)")
+        } else if askingName {
         } else if aiStatus != .ok && !connectCard {
             ensureAI(offer: true) { [weak self] in self?.greetIfEmpty() }
         } else { greetIfEmpty() }
@@ -671,7 +720,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func chip(_ i: Int) {
-        if askingName { dinoSays("먼저 네 이름을 알려 줘!"); return }
+        askingName = false                     // a button instead of a name = skipped
         let prompts = [
             "나한테 짧고 재미있는 이야기 하나 들려줘. 이야기 중간에 내가 고를 수 있는 선택지를 하나 줘.",
             "나한테 맞는 쉬운 퀴즈 하나 내줘. 답은 내가 말한 다음에 알려줘.",
@@ -687,6 +736,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         switch e {
         case .text(let t):
             recentLines.append("디노: \(t.prefix(200))")
+            ChatLog.add(user: false, t)
             chat.append(role: .dino, t)
             pet.talkingUntil = Date().addingTimeInterval(min(4, 0.8 + Double(t.count) / 40))
             Speaker.speak(t)
@@ -1064,7 +1114,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let name = friendName(id, "친구")
             let online = lan?.find(id) != nil
             if let d = friendDinos[id] { d.update(name: name, look: lookOf(id), online: online); continue }
-            let d = FriendDino(id: id, name: name, look: lookOf(id), online: online) { [weak self] in self?.pet.window.frame ?? .zero }
+            let d = FriendDino(id: id, name: name, look: lookOf(id), online: online, spot: store.state.lanFriendSpots[id]) { [weak self] in self?.pet.window.frame ?? .zero }
+            d.onMoved = { [weak self] d in self?.store.state.lanFriendSpots[d.id] = d.spot }
             d.activity = { Store.shared.state.activity }
             d.menu = { [weak self] d in self?.friendMenu(d.id) ?? NSMenu() }
             d.onClick = { [weak self] d in self?.messageFriend(d.id) }
@@ -1518,8 +1569,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if store.state.kidMode && !parentGate("앱을 업데이트하려면 보호자 확인이 필요해요.") { return }
         updating = true
         pet.say("새 옷 갈아입는 중… 금방 돌아올게! 🦖", duration: 6, speak: false)
-        Updater.install(rel) { [weak self] f in
+        let win = UpdateProgressWindow(version: rel.version)
+        Updater.install(rel, progress: { step, f in win.update(step, f) }) { [weak self] f in
             guard let self, let f else { return }
+            win.close()
             self.updating = false
             let (msg, why) = Updater.message(f)
             self.updateAlert(msg, details: why)
@@ -1839,12 +1892,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let snd = item("효과음", #selector(menuSound)); snd.state = s.sound ? .on : .off
         let rm = item("창 위로 놀러 가기", #selector(menuRoam)); rm.state = s.roam ? .on : .off
         m.addItem(snd)
-        let act = NSMenuItem(title: "활발함", action: nil, keyEquivalent: "")
+        let act = NSMenuItem(title: "움직임", action: nil, keyEquivalent: "")
         let asub = NSMenu()
-        for (i, (label, v)) in [("차분하게", "calm"), ("보통", "normal"), ("신나게", "lively")].enumerated() {
+        let still = item("🧍 제자리에 가만히 (기본)", #selector(menuStayPut)); still.state = s.stayPut ? .on : .off
+        asub.addItem(still)
+        asub.addItem(.separator())
+        for (i, (label, v)) in [("차분하게 돌아다니기", "calm"), ("보통으로 돌아다니기", "normal"), ("신나게 돌아다니기", "lively")].enumerated() {
             let it = item(label, #selector(menuActivity(_:)))
             it.tag = i
-            it.state = s.activity == v ? .on : .off
+            it.state = !s.stayPut && s.activity == v ? .on : .off
             asub.addItem(it)
         }
         act.submenu = asub
@@ -1872,10 +1928,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         psub.addItem(.separator())
         psub.addItem(item("지금 내 성격은?", #selector(menuWhoAmI)))
         psub.addItem(item("배운 것 초기화", #selector(menuForgetLearned)))
+        psub.addItem(item("🧠 대화 기억 지우기…", #selector(menuForgetChat)))
         let learn = item("대화로 성격 배우기 (AI 사용량 조금)", #selector(menuLearn)); learn.state = s.learnPersonality ? .on : .off
         psub.addItem(learn)
         persona.submenu = psub
         m.addItem(persona)
+        if s.hatched { m.addItem(item(s.friendName == nil ? "🙋 내 이름 알려 주기…" : "🙋 내 이름 바꾸기…", #selector(menuTellName))) }
         m.addItem(item("🎨 외형 바꾸기…", #selector(menuDesign)))
         if s.customLook != nil { m.addItem(item("🦖 공룡으로 되돌리기", #selector(menuDinoLook))) }
         let decor = item("성장 장식 보이기 (목도리·날개·왕관)", #selector(menuDecor)); decor.state = s.showDecor ? .on : .off
@@ -1924,7 +1982,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Speaker.speak("안녕! 나는 \(store.state.name)야.")
     }
     @objc func menuQuit() { NSApp.terminate(nil) }
-    @objc func menuActivity(_ sender: NSMenuItem) { store.state.activity = ["calm", "normal", "lively"][sender.tag] }
+    @objc func menuActivity(_ sender: NSMenuItem) { store.state.activity = ["calm", "normal", "lively"][sender.tag]; store.state.stayPut = false }
+    @objc func menuStayPut() { store.state.stayPut = true }
     @objc func menuMoveRule(_ sender: NSMenuItem) {
         let rule = sender.tag == 1 ? "desktop" : "floor"
         guard store.state.moveRule != rule else { return }
@@ -1968,6 +2027,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// Show the last remembered turns when the app starts again.
+    private func restoreTranscript() {
+        let past = ChatLog.recent(12)
+        guard !past.isEmpty, store.state.hatched else { return }
+        chat.append(role: .system, "— 지난 대화 (다시 켜도 기억하고 있어) —")
+        for e in past { chat.append(role: e.r == "user" ? .me : .dino, e.t) }
+        chat.append(role: .system, "— 여기까지 —")
+    }
+
+    @objc private func menuForgetChat() {
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = "대화 기억을 지울까요?"
+        a.informativeText = "디노가 지금까지 나눈 대화를 잊어요. 이름·우정·성격은 그대로예요."
+        a.addButton(withTitle: "지우기"); a.addButton(withTitle: "취소")
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        ChatLog.clear()
+        brain.reset()
+        chat.clearTranscript()
+        pet.say("대화 기억을 지웠어. 새로 시작하자! 🦖", duration: 4, speak: false)
+    }
+
     @objc func menuReset() {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
@@ -1976,11 +2057,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.addButton(withTitle: "다시 시작")
         alert.addButton(withTitle: "취소")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
+        ChatLog.clear()
         brain.reset()
         chat.close()
         chat.clearTranscript()
         var s = store.state
-        s.hatched = false; s.bornAt = nil; s.friendName = nil; s.bond = 0; s.lastFedAt = nil
+        s.hatched = false; s.bornAt = nil; s.friendName = nil; s.nameAsked = false; s.bond = 0; s.lastFedAt = nil
         store.state = s
         askingName = false
         pet.stayStill = false

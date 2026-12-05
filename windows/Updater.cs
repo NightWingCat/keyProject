@@ -15,7 +15,35 @@ public static class Updater
     public const string WinAsset = "DinoPet-win-x64.exe";
 
     public sealed record Release(string Version, string Notes, Dictionary<string, string> Assets);
-    public enum Failure { None, Network, NotFound, NoReleases, NoAsset, BadChecksum, Swap, NoWrite }
+    public enum Failure { None, Network, RateLimited, NotFound, NoReleases, NoAsset, BadChecksum, Swap, NoWrite }
+
+    /// GitHub answers 403/429 when too many requests came from this network: not a connection problem.
+    public static (Failure, string) HttpFailure(int code) =>
+        code == 403 || code == 429 ? (Failure.RateLimited, $"HTTP {code} (요청 한도 초과)") : (Failure.Network, "HTTP " + code);
+
+    /// The update steps shown in the progress window (download → SHA256 → swap → restart).
+    public enum Step { Download = 1, Verify, Swap, Restart }
+
+    public static string StepTitle(Step s) => s switch
+    {
+        Step.Download => "새 버전 내려받는 중",
+        Step.Verify => "안전한 파일인지 확인하는 중 (SHA256)",
+        Step.Swap => "새 버전으로 바꾸는 중",
+        _ => "다시 켜는 중",
+    };
+
+    /// Overall 0…1 for a step at `fraction` 0…1 (download is the long one: 0–80%).
+    public static double Overall(Step s, double fraction)
+    {
+        double f = Math.Clamp(fraction, 0, 1);
+        return s switch
+        {
+            Step.Download => 0.8 * f,
+            Step.Verify => 0.8 + 0.05 * f,
+            Step.Swap => 0.85 + 0.1 * f,
+            _ => 0.95 + 0.05 * f,
+        };
+    }
 
     public static string Current => Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "0.0.0";
 
@@ -109,7 +137,7 @@ public static class Updater
                 int rc = (int)repoResp.StatusCode;
                 return (null, rc == 200 ? Failure.NoReleases : rc == 404 ? Failure.NotFound : Failure.Network, "HTTP " + rc);
             }
-            if (!resp.IsSuccessStatusCode) return (null, Failure.Network, "HTTP " + (int)resp.StatusCode);
+            if (!resp.IsSuccessStatusCode) { var (hf, hd) = HttpFailure((int)resp.StatusCode); return (null, hf, hd); }
             var rel = ParseRelease(await resp.Content.ReadAsStringAsync());
             if (rel == null) return (null, Failure.Network, "Release 정보를 읽지 못했어요.");
             return (Compare(rel.Version, Current) > 0 ? rel : null, Failure.None, null);
@@ -118,18 +146,43 @@ public static class Updater
     }
 
     /// Downloads, verifies SHA256 and swaps the exe in place (see Swap). On success the caller should exit the app.
-    public static async Task<(Failure, string)> Install(Release rel)
+    /// `progress` gets (step, 0…1 within the step) on the UI thread's context.
+    public static async Task<(Failure, string)> Install(Release rel, IProgress<(Step, double)> progress = null)
     {
         if (!rel.Assets.TryGetValue(WinAsset, out var exeUrl) || !rel.Assets.TryGetValue("SHA256SUMS", out var sumsUrl)) return (Failure.NoAsset, null);
         byte[] exe; Dictionary<string, string> sums;
+        progress?.Report((Step.Download, 0));
         try
         {
-            sums = ParseSums(await Http.GetStringAsync(sumsUrl));
-            exe = await Http.GetByteArrayAsync(exeUrl);
+            using (var sr = await Http.GetAsync(sumsUrl))
+            {
+                if (!sr.IsSuccessStatusCode) return HttpFailure((int)sr.StatusCode);
+                sums = ParseSums(await sr.Content.ReadAsStringAsync());
+            }
+            using var resp = await Http.GetAsync(exeUrl, HttpCompletionOption.ResponseHeadersRead);
+            if (!resp.IsSuccessStatusCode) return HttpFailure((int)resp.StatusCode);
+            long total = resp.Content.Headers.ContentLength ?? 0;
+            using var src = await resp.Content.ReadAsStreamAsync();
+            using var ms = new MemoryStream(total > 0 ? (int)Math.Min(total, int.MaxValue) : 0);
+            var buf = new byte[81920];
+            int n; long got = 0, lastReport = 0;
+            while ((n = await src.ReadAsync(buf)) > 0)
+            {
+                ms.Write(buf, 0, n);
+                got += n;
+                if (total > 0 && got - lastReport > total / 200) { lastReport = got; progress?.Report((Step.Download, (double)got / total)); }
+            }
+            exe = ms.ToArray();
         }
         catch (Exception ex) { return (Failure.Network, ex.Message); }
+        progress?.Report((Step.Download, 1));
+        progress?.Report((Step.Verify, 0));
         if (!Verify(exe, WinAsset, sums)) return (Failure.BadChecksum, null);
-        return Swap(exe, Environment.ProcessPath!);
+        progress?.Report((Step.Verify, 1));
+        progress?.Report((Step.Swap, 0));
+        var result = Swap(exe, Environment.ProcessPath!);
+        if (result.Item1 == Failure.None) { progress?.Report((Step.Swap, 1)); progress?.Report((Step.Restart, 0.5)); }
+        return result;
     }
 
     /// Old file name next to the running exe ("DinoPet.exe" → "DinoPet.old.exe"; works if the user renamed it).
@@ -192,6 +245,7 @@ public static class Updater
         Failure.BadChecksum => ("받은 파일이 이상해서 설치하지 않았어. 안전이 먼저야!", "SHA256이 SHA256SUMS와 달라요."),
         Failure.NoWrite => ("이 폴더에는 내가 직접 새 버전을 넣을 수 없어. 나를 바탕화면이나 내 문서 폴더로 옮겨 두면 다음부터 알아서 업데이트할게!", $"쓰기 권한이 없는 폴더예요: {detail}"),
         Failure.Swap => ("바꿔 끼우다가 문제가 생겼어. 지금 버전은 그대로야.", detail ?? ""),
+        Failure.RateLimited => ("GitHub이 잠깐 바빠요. 잠시 후 다시 시도해 줘! 🦖", (detail ?? "요청 한도 초과") + " — 조금 기다렸다가 다시 '업데이트 확인'을 눌러 주세요."),
         _ => ("인터넷 연결을 확인해 줘. 나중에 다시 해 볼게!", detail ?? ""),
     };
 }
